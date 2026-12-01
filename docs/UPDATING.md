@@ -242,6 +242,8 @@ else
     cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-db-$(date +%Y%m%d).db
 fi
 sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 
 # Backup configuration
 sudo cp /opt/lacylights/backend/.env ~/lacylights-env-$(date +%Y%m%d).backup
@@ -408,6 +410,8 @@ sudo nano /etc/apticron/apticron.conf
 
    # Restart
    sudo systemctl restart lacylights
+   # The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+   if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
    ```
 
 ### Database Migration Issues
@@ -445,6 +449,8 @@ sudo nano /etc/apticron/apticron.conf
 
    # Start the service again
    sudo systemctl start lacylights
+   # The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+   if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
    ```
 
    A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet neither copies nor resets (it only starts the service again): run this whole block once more. If the file is still there, do not reset.** A file that stays usually means another program (for example a `sqlite3` shell) still has the database open: close it, then run the block again. Close such programs before a restore too.
@@ -522,6 +528,8 @@ else
     echo "$DB_BACKUP not found: nothing restored"
 fi
 sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 ```
 
 ## Best Practices

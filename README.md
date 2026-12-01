@@ -770,6 +770,8 @@ else
     cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-backup.db
 fi
 sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 
 # Backup config
 sudo cp /opt/lacylights/backend/.env ~/lacylights-config.backup
@@ -801,6 +803,8 @@ else
     echo "~/lacylights-backup.db not found: nothing restored"
 fi
 sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 ```
 
 ## Creating Distributable Images
@@ -947,8 +951,9 @@ ssh pi@lacylights.local 'sqlite3 /opt/lacylights/backend/prisma/lacylights.db'  
 # Backup: stops the service for a complete copy, then starts it again even if the copy fails.
 # It copies nothing if the stop fails, or if lacylights.db-wal or -journal is still there after
 # the stop (the server did not shut down cleanly): run it again, so the service is started and
-# stopped once more.
-ssh pi@lacylights.local 'if ! sudo systemctl stop lacylights; then echo "stop failed: not copied"; elif [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then echo "lacylights.db-wal or -journal still present: not copied, run again"; else cp /opt/lacylights/backend/prisma/lacylights.db ~/backup.db; fi; sudo systemctl start lacylights'  # Backup
+# stopped once more. The stop also stops the GPIO recovery button (lacylights-gpio), so it is
+# started again too.
+ssh pi@lacylights.local 'if ! sudo systemctl stop lacylights; then echo "stop failed: not copied"; elif [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then echo "lacylights.db-wal or -journal still present: not copied, run again"; else cp /opt/lacylights/backend/prisma/lacylights.db ~/backup.db; fi; sudo systemctl start lacylights; if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi'  # Backup
 ```
 
 ---

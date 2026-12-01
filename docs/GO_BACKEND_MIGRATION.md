@@ -121,7 +121,9 @@ sudo mkdir -p /opt/lacylights/backups/manual-migration
 # Stop the service so the database copy is complete
 # (it stays stopped; Step 3's stop is then a no-op).
 # If you stop the migration before Step 3, run
-# `sudo systemctl start lacylights` to bring the Node backend back.
+# `sudo systemctl start lacylights` to bring the Node backend back,
+# then `sudo systemctl start lacylights-gpio` (the stop also stops the
+# GPIO recovery button, which Requires= lacylights).
 # Backup database, only after a successful, clean stop (see the note below)
 if ! sudo systemctl stop lacylights; then
     echo "stop failed: NOT backed up"
@@ -215,6 +217,8 @@ sudo systemctl daemon-reload
 
 ```bash
 sudo systemctl start lacylights
+# The stop in Step 1/3 also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 ```
 
 ### Step 7: Verify Migration
@@ -312,6 +316,8 @@ sudo cp /opt/lacylights/backend/.env.pre-go-migration \
 
 # Start Node backend
 sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 ```
 
 ### Manual Rollback
@@ -347,6 +353,8 @@ sudo systemctl daemon-reload
 
 # Start Node backend
 sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 ```
 
 ## Troubleshooting
@@ -431,6 +439,8 @@ else
     echo "/opt/lacylights/backups/manual-migration/lacylights.db not found: nothing restored"
 fi
 sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 ```
 
 ## New Installations
