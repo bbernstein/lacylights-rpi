@@ -895,8 +895,14 @@ except Exception as e:
     mv "$temp_dir/extract" "$repo_dir" || {
         print_error "Failed to move extracted files"
         print_status "Attempting to restore from backup..."
-        restore_from_backup "$backup_file" "$repo_name"
-        rm -rf "$temp_dir" "$temp_backup"
+        if restore_from_backup "$backup_file" "$repo_name"; then
+            rm -rf "$temp_dir" "$temp_backup"
+        else
+            # Keep the stash: with the tarball unusable it may be the
+            # only remaining copy of the config/DB files and backups/
+            print_error "Rollback from $backup_file also failed: $repo_dir may be missing; restore it by hand. The preserved config/DB files are in $temp_backup (copy them somewhere persistent before rebooting: /tmp may be cleared)"
+            rm -rf "$temp_dir"
+        fi
         return 1
     }
 
@@ -919,7 +925,7 @@ except Exception as e:
             else
                 # Keep the stash: with the tarball unusable it may be the
                 # only remaining copy of the DB files and backups/
-                print_error "Rollback from $backup_file also failed: the lacylights service may be stopped and $repo_dir missing; restore it by hand. The preserved DB files and backups/ are in $temp_backup"
+                print_error "Rollback from $backup_file also failed: the lacylights service may be stopped and $repo_dir missing; restore it by hand. The preserved DB files and backups/ are in $temp_backup (copy them somewhere persistent before rebooting: /tmp may be cleared)"
                 rm -rf "$temp_dir"
             fi
             return 1
