@@ -607,7 +607,9 @@ update_repo() {
     fi
 
     # For lacylights-go, back up the SQLite DB files and go's backups/ dir
-    # (abort before any download, stop or delete if this fails)
+    # (abort before any download, stop or delete if this fails).
+    # The backend is still running here, so this is a hot copy; stopping it
+    # before the copy is lacylights-rpi#77 items 1 and 3.
     if [ "$repo_name" = "lacylights-go" ]; then
         if ! preserve_backend_db_state "$repo_dir" "$temp_backup"; then
             print_error "Failed to preserve $repo_name database files. Aborting update."
