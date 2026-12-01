@@ -439,8 +439,11 @@ preserve_backend_db_state() {
     local stash_dir="$2"
     local name
 
-    # cp -p: keep owner (the update runs as root), mode and mtime, so a
-    # restored -journal stays writable by the lacylights service user
+    # cp -p: keep owner (the update runs as root), mode and mtime, so the
+    # restored files stay owned by and writable for the lacylights service
+    # user. Creating or deleting side files also needs write access to the
+    # repo dir itself, which update_repo recreates as root (pre-existing;
+    # lacylights-rpi#77 item 12)
     for name in "${BACKEND_DB_FILES[@]}"; do
         if [ -f "$repo_dir/$name" ]; then
             if ! cp -p "$repo_dir/$name" "$stash_dir/$name"; then
