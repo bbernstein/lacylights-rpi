@@ -437,9 +437,11 @@ preserve_backend_db_state() {
     local stash_dir="$2"
     local name
 
+    # cp -p: keep owner (the update runs as root), mode and mtime, so a
+    # restored -journal stays writable by the lacylights service user
     for name in "${BACKEND_DB_FILES[@]}"; do
         if [ -f "$repo_dir/$name" ]; then
-            cp "$repo_dir/$name" "$stash_dir/$name" || {
+            cp -p "$repo_dir/$name" "$stash_dir/$name" || {
                 print_error "Failed to preserve $repo_dir/$name"
                 return 1
             }
@@ -468,7 +470,7 @@ restore_backend_db_state() {
 
     for name in "${BACKEND_DB_FILES[@]}"; do
         if [ -f "$stash_dir/$name" ]; then
-            cp "$stash_dir/$name" "$repo_dir/$name" || {
+            cp -p "$stash_dir/$name" "$repo_dir/$name" || {
                 print_error "Failed to restore $repo_dir/$name"
                 return 1
             }

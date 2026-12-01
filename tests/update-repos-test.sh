@@ -178,6 +178,37 @@ test_roundtrip_keeps_modes_and_mtimes() {
     done
 }
 
+# --- DB files keep mode and mtime (cp -p; as root it also keeps the owner) ---
+test_roundtrip_keeps_db_file_modes_and_mtimes() {
+    new_case "test_roundtrip_keeps_db_file_modes_and_mtimes"
+    make_src "$CASE_DIR/src" all
+    local old_umask name f
+    old_umask=$(umask)
+    # 0664 under umask 022: a plain cp would create the copy as 0644
+    umask 022
+    chmod 664 "$CASE_DIR/src/lacylights.db" "$CASE_DIR/src/lacylights.db-journal"
+    chmod 660 "$CASE_DIR/src/lacylights.db-wal" "$CASE_DIR/src/lacylights.db-shm"
+    for name in "${BACKEND_DB_FILES[@]}"; do
+        touch -t 202001010000 "$CASE_DIR/src/$name"
+    done
+    roundtrip "$CASE_DIR/src" "$CASE_DIR/stash" "$CASE_DIR/new"
+    umask "$old_umask"
+    assert_eq 0 "$PRESERVE_RC" "preserve returns 0"
+    assert_eq 0 "$RESTORE_RC" "restore returns 0"
+    assert_eq 664 "$(mode_of "$CASE_DIR/new/lacylights.db")" "lacylights.db keeps mode 664"
+    assert_eq 664 "$(mode_of "$CASE_DIR/new/lacylights.db-journal")" "lacylights.db-journal keeps mode 664"
+    assert_eq 660 "$(mode_of "$CASE_DIR/new/lacylights.db-wal")" "lacylights.db-wal keeps mode 660"
+    assert_eq 660 "$(mode_of "$CASE_DIR/new/lacylights.db-shm")" "lacylights.db-shm keeps mode 660"
+    for name in "${BACKEND_DB_FILES[@]}"; do
+        f="$CASE_DIR/new/$name"
+        if [ -e "$f" ] && [ ! "$f" -nt "$TMP_ROOT/ref" ] && [ ! "$TMP_ROOT/ref" -nt "$f" ]; then
+            pass "mtime kept for $name"
+        else
+            fail "mtime kept for $name"
+        fi
+    done
+}
+
 # --- Missing items are skipped, and nothing is created for them ---
 test_absent_items_are_skipped_and_not_created() {
     new_case "test_absent_items_are_skipped_and_not_created"
@@ -264,21 +295,39 @@ test_symlinked_repo_dir_is_followed() {
 # --- Source guard: sourcing defines functions only; executing runs main ---
 test_sourcing_skips_main_and_executing_runs_it() {
     new_case "test_sourcing_skips_main_and_executing_runs_it"
-    local out
+    local out copy fake_root
     # shellcheck disable=SC2016 # $1 is expanded by the inner bash
     if out=$(bash -c 'source "$1"; echo sourced-ok' _ "$SCRIPT" 2>&1); then rc=0; else rc=$?; fi
+    assert_eq 0 "$rc" "sourcing exits 0"
     assert_eq "sourced-ok" "$out" "sourcing does not run main"
-    if out=$(bash "$SCRIPT" __no_such_command__ 2>&1); then rc=0; else rc=$?; fi
+    # Execute a copy rooted in a temp dir: main creates the log dir and logs
+    # the error, and must never touch the host's /opt/lacylights.
+    fake_root="$CASE_DIR/root"
+    copy="$CASE_DIR/update-repos.sh"
+    sed "s|^LACYLIGHTS_ROOT=\"/opt/lacylights\"\$|LACYLIGHTS_ROOT=\"$fake_root\"|" "$SCRIPT" > "$copy"
+    if grep -qx "LACYLIGHTS_ROOT=\"$fake_root\"" "$copy"; then
+        pass "test copy is rooted in the temp dir"
+    else
+        fail "test copy is rooted in the temp dir (LACYLIGHTS_ROOT line not found)"
+        return
+    fi
+    if out=$(bash "$copy" __no_such_command__ 2>&1); then rc=0; else rc=$?; fi
     assert_ne 0 "$rc" "executing with an unknown command exits non-zero"
     case "$out" in
-        *"Unknown command"*|*"/opt/lacylights"*) pass "executing runs main" ;;
+        *"Unknown command: __no_such_command__"*) pass "executing runs main" ;;
         *) fail "executing runs main (output: $out)" ;;
     esac
+    if grep -q "ERROR: Unknown command: __no_such_command__" "$fake_root/logs/update.log" 2>/dev/null; then
+        pass "main logs to the temp root"
+    else
+        fail "main logs to the temp root"
+    fi
 }
 
 rc=0
 test_roundtrip_preserves_all_db_files_and_backups
 test_roundtrip_keeps_modes_and_mtimes
+test_roundtrip_keeps_db_file_modes_and_mtimes
 test_absent_items_are_skipped_and_not_created
 test_nothing_present_is_a_noop
 test_restore_replaces_existing_backups_without_nesting

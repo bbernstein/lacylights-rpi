@@ -340,7 +340,12 @@ sudo cat /opt/lacylights/backend/.env > ~/lacylights-backup.env
 
 # Database (stop the service first so the copy is complete)
 sudo systemctl stop lacylights
-cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-backup.db
+# Copy only after a clean stop (see the note below)
+if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ]; then
+    echo "lacylights.db-wal still present: start and stop the service again, then copy"
+else
+    cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-backup.db
+fi
 sudo systemctl start lacylights
 ```
 

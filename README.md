@@ -762,7 +762,12 @@ ssh pi@lacylights.local
 
 # Backup database (stop the service first so the copy is complete)
 sudo systemctl stop lacylights
-cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-backup.db
+# Copy only after a clean stop (see the note below)
+if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ]; then
+    echo "lacylights.db-wal still present: start and stop the service again, then copy"
+else
+    cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-backup.db
+fi
 sudo systemctl start lacylights
 
 # Backup config
@@ -934,9 +939,9 @@ ssh pi@lacylights.local '~/lacylights-setup/utils/wifi-diagnostic.sh'    # WiFi 
 # Database
 ssh pi@lacylights.local 'sqlite3 /opt/lacylights/backend/prisma/lacylights.db'  # Connect to DB
 # Backup: stops the service for a complete copy, then starts it again even if the copy fails.
-# If lacylights.db-wal is still there after the stop, the server did not shut down cleanly:
-# start and stop the service once more before copying.
-ssh pi@lacylights.local 'sudo systemctl stop lacylights && cp /opt/lacylights/backend/prisma/lacylights.db ~/backup.db; sudo systemctl start lacylights'  # Backup
+# It copies nothing if lacylights.db-wal is still there after the stop (the server did not
+# shut down cleanly): run it again, so the service is started and stopped once more.
+ssh pi@lacylights.local 'sudo systemctl stop lacylights && if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ]; then echo "lacylights.db-wal still present: not copied, run again"; else cp /opt/lacylights/backend/prisma/lacylights.db ~/backup.db; fi; sudo systemctl start lacylights'  # Backup
 ```
 
 ---

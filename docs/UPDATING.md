@@ -234,7 +234,12 @@ ssh pi@lacylights.local
 
 # Backup database (stop the service first so the copy is complete)
 sudo systemctl stop lacylights
-cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-db-$(date +%Y%m%d).db
+# Copy only after a clean stop (see the note below)
+if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ]; then
+    echo "lacylights.db-wal still present: start and stop the service again, then copy"
+else
+    cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-db-$(date +%Y%m%d).db
+fi
 sudo systemctl start lacylights
 
 # Backup configuration
@@ -415,15 +420,21 @@ sudo nano /etc/apticron/apticron.conf
 
 3. Reset if necessary (CAUTION: deletes data):
    ```bash
-   # Backup first! (stop the service so the copy is complete)
+   # Backup first! (stop the service so the copy is complete; it stays
+   # stopped until the reset is done)
    sudo systemctl stop lacylights
-   cp /opt/lacylights/backend/prisma/lacylights.db ~/backup-before-reset.db
-   sudo systemctl start lacylights
 
-   # Reset
-   npx prisma migrate reset --force
+   # Reset only after a clean stop and a successful backup (see the note below)
+   if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ]; then
+       echo "lacylights.db-wal still present: start and stop the service again; nothing copied or reset"
+   else
+       cp /opt/lacylights/backend/prisma/lacylights.db ~/backup-before-reset.db && npx prisma migrate reset --force
+   fi
 
    # Restore data if needed (copy backup back)
+
+   # Start the service again
+   sudo systemctl start lacylights
    ```
 
    A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it, and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` is still there after the stop, the server did not shut down cleanly: start and stop the service once more before copying.**

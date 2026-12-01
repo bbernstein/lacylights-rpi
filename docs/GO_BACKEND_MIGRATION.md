@@ -122,9 +122,13 @@ sudo mkdir -p /opt/lacylights/backups/manual-migration
 # (it stays stopped; Step 3's stop is then a no-op)
 sudo systemctl stop lacylights
 
-# Backup database
-sudo cp /opt/lacylights/backend/prisma/lacylights.db \
-     /opt/lacylights/backups/manual-migration/
+# Backup database, only after a clean stop (see the note below)
+if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ]; then
+    echo "lacylights.db-wal still present: start and stop the service again, then copy"
+else
+    sudo cp /opt/lacylights/backend/prisma/lacylights.db \
+         /opt/lacylights/backups/manual-migration/
+fi
 
 # Backup environment config
 sudo cp /opt/lacylights/backend/.env \

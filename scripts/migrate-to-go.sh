@@ -195,8 +195,11 @@ create_backup() {
         print_info "Backing up database..."
         sudo cp "$DATABASE_PATH" "$BACKUP_SUBDIR/lacylights.db"
         sudo cp "$DATABASE_PATH" "${DATABASE_PATH}.pre-go-migration"
-        # The Node backend is still running here, so copy its SQLite side files
-        # together with the DB; they are needed for a manual recovery.
+        # The Node backend is still running here, so all of these copies
+        # (including .pre-go-migration, which rollback restores) are
+        # best-effort hot copies that can miss or tear an in-flight write.
+        # Copy the SQLite side files too; they are needed for a manual
+        # recovery. Stopping Node before this backup is lacylights-rpi#77.
         for suffix in -wal -shm -journal; do
             if [ -f "${DATABASE_PATH}${suffix}" ]; then
                 sudo cp "${DATABASE_PATH}${suffix}" "$BACKUP_SUBDIR/lacylights.db${suffix}"
