@@ -94,6 +94,10 @@ rollback() {
     # Restore database if backup exists
     if [ -f "${DATABASE_PATH}.pre-go-migration" ]; then
         print_info "Restoring database backup..."
+        # Clear stale SQLite side files first: a WAL left by the Go attempt or a
+        # hot journal left by Node would be replayed into the restored file on
+        # the next open and corrupt it.
+        sudo rm -f "${DATABASE_PATH}-wal" "${DATABASE_PATH}-shm" "${DATABASE_PATH}-journal"
         sudo cp "${DATABASE_PATH}.pre-go-migration" "$DATABASE_PATH"
         sudo chown lacylights:lacylights "$DATABASE_PATH"
     fi
@@ -191,6 +195,13 @@ create_backup() {
         print_info "Backing up database..."
         sudo cp "$DATABASE_PATH" "$BACKUP_SUBDIR/lacylights.db"
         sudo cp "$DATABASE_PATH" "${DATABASE_PATH}.pre-go-migration"
+        # The Node backend is still running here, so copy its SQLite side files
+        # together with the DB; they are needed for a manual recovery.
+        for suffix in -wal -shm -journal; do
+            if [ -f "${DATABASE_PATH}${suffix}" ]; then
+                sudo cp "${DATABASE_PATH}${suffix}" "$BACKUP_SUBDIR/lacylights.db${suffix}"
+            fi
+        done
         print_success "Database backed up"
     else
         print_warning "Database not found at $DATABASE_PATH"
