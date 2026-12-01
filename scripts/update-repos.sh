@@ -447,7 +447,10 @@ preserve_backend_db_state() {
                 # The backend still runs here: a file it deleted between the
                 # test and the copy (a rollback -journal after a write) is
                 # skipped like one that was never there. Any other failure aborts.
+                # A partial copy left by the failed cp is removed, so restore
+                # never brings back a truncated file as a hot -journal.
                 if [ ! -e "$repo_dir/$name" ]; then
+                    rm -f "$stash_dir/$name"
                     print_warning "$repo_dir/$name disappeared during the copy; skipped"
                     continue
                 fi

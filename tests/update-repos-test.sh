@@ -298,6 +298,35 @@ test_preserve_skips_file_that_vanishes_during_copy() {
     assert_file "$CASE_DIR/stash/backups/$BAK1" "backups/ stashed after the skipped file"
 }
 
+# --- A failed copy that left a partial stash file, then lost its source,
+# --- leaves nothing in the stash (restore must not bring back a truncated file)
+test_preserve_drops_partial_copy_of_vanished_file() {
+    new_case "test_preserve_drops_partial_copy_of_vanished_file"
+    local out
+    make_src "$CASE_DIR/src" all
+    mkdir -p "$CASE_DIR/stash"
+    cp() {
+        case "$*" in
+            *"/lacylights.db-journal "*)
+                # e.g. ENOSPC partway through, then the backend deletes the journal
+                printf 'trunc' > "$CASE_DIR/stash/lacylights.db-journal"
+                rm -f "$CASE_DIR/src/lacylights.db-journal"
+                return 1
+                ;;
+        esac
+        command cp "$@"
+    }
+    if out=$(preserve_backend_db_state "$CASE_DIR/src" "$CASE_DIR/stash" 2>&1); then rc=0; else rc=$?; fi
+    unset -f cp
+    assert_eq 0 "$rc" "preserve returns 0 when the failed file's source is gone"
+    assert_absent "$CASE_DIR/stash/lacylights.db-journal" "partial -journal copy removed from the stash"
+    assert_file_content "$CASE_DIR/stash/lacylights.db" "db-main" "lacylights.db stashed"
+    mkdir -p "$CASE_DIR/dst"
+    if restore_backend_db_state "$CASE_DIR/stash" "$CASE_DIR/dst"; then rc=0; else rc=$?; fi
+    assert_eq 0 "$rc" "restore returns 0"
+    assert_absent "$CASE_DIR/dst/lacylights.db-journal" "no truncated -journal restored"
+}
+
 # --- Restore fails (non-zero) when the target cannot be written ---
 test_restore_fails_when_target_unusable() {
     new_case "test_restore_fails_when_target_unusable"
@@ -371,6 +400,7 @@ test_restore_replaces_existing_backups_without_nesting
 test_preserve_fails_when_stash_unusable
 test_preserve_fails_when_db_file_copy_fails
 test_preserve_skips_file_that_vanishes_during_copy
+test_preserve_drops_partial_copy_of_vanished_file
 test_restore_fails_when_target_unusable
 test_symlinked_repo_dir_is_followed
 test_sourcing_skips_main_and_executing_runs_it
