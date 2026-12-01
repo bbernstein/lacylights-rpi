@@ -291,11 +291,15 @@ sudo systemctl daemon-reload
 
 # Restore database (if needed); remove the old -wal/-shm/-journal
 # files first so SQLite does not replay them onto the restored database
-sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
-     /opt/lacylights/backend/prisma/lacylights.db-shm \
-     /opt/lacylights/backend/prisma/lacylights.db-journal
-sudo cp /opt/lacylights/backend/prisma/lacylights.db.pre-go-migration \
-     /opt/lacylights/backend/prisma/lacylights.db
+if sudo test -f /opt/lacylights/backend/prisma/lacylights.db.pre-go-migration; then
+    sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+         /opt/lacylights/backend/prisma/lacylights.db-shm \
+         /opt/lacylights/backend/prisma/lacylights.db-journal
+    sudo cp /opt/lacylights/backend/prisma/lacylights.db.pre-go-migration \
+         /opt/lacylights/backend/prisma/lacylights.db
+else
+    echo "lacylights.db.pre-go-migration not found: database not restored"
+fi
 
 # Restore environment config (if needed)
 sudo cp /opt/lacylights/backend/.env.pre-go-migration \
@@ -318,11 +322,15 @@ sudo cp /opt/lacylights/backups/manual-migration/lacylights.service \
      /etc/systemd/system/lacylights.service
 # Remove the old -wal/-shm/-journal files so SQLite does not replay
 # them onto the restored database
-sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
-     /opt/lacylights/backend/prisma/lacylights.db-shm \
-     /opt/lacylights/backend/prisma/lacylights.db-journal
-sudo cp /opt/lacylights/backups/manual-migration/lacylights.db \
-     /opt/lacylights/backend/prisma/lacylights.db
+if sudo test -f /opt/lacylights/backups/manual-migration/lacylights.db; then
+    sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+         /opt/lacylights/backend/prisma/lacylights.db-shm \
+         /opt/lacylights/backend/prisma/lacylights.db-journal
+    sudo cp /opt/lacylights/backups/manual-migration/lacylights.db \
+         /opt/lacylights/backend/prisma/lacylights.db
+else
+    echo "/opt/lacylights/backups/manual-migration/lacylights.db not found: database not restored"
+fi
 sudo cp /opt/lacylights/backups/manual-migration/.env \
      /opt/lacylights/backend/.env
 
@@ -397,12 +405,16 @@ ls -la /opt/lacylights/backend/prisma/lacylights.db
 # Restore from backup (remove the old -wal/-shm/-journal files so
 # SQLite does not replay them onto the restored database)
 sudo systemctl stop lacylights
-sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
-     /opt/lacylights/backend/prisma/lacylights.db-shm \
-     /opt/lacylights/backend/prisma/lacylights.db-journal
-sudo cp /opt/lacylights/backups/manual-migration/lacylights.db \
-     /opt/lacylights/backend/prisma/lacylights.db
-sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+if sudo test -f /opt/lacylights/backups/manual-migration/lacylights.db; then
+    sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+         /opt/lacylights/backend/prisma/lacylights.db-shm \
+         /opt/lacylights/backend/prisma/lacylights.db-journal
+    sudo cp /opt/lacylights/backups/manual-migration/lacylights.db \
+         /opt/lacylights/backend/prisma/lacylights.db
+    sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+else
+    echo "/opt/lacylights/backups/manual-migration/lacylights.db not found: nothing restored"
+fi
 sudo systemctl start lacylights
 ```
 

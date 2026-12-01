@@ -370,11 +370,15 @@ sudo chown lacylights:lacylights /opt/lacylights/backend/.env
 # Restore database (remove the old -wal/-shm/-journal files so SQLite
 # does not replay them onto the restored database)
 sudo systemctl stop lacylights
-sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
-     /opt/lacylights/backend/prisma/lacylights.db-shm \
-     /opt/lacylights/backend/prisma/lacylights.db-journal
-sudo cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
-sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+if [ -f ~/lacylights-backup.db ]; then
+    sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+         /opt/lacylights/backend/prisma/lacylights.db-shm \
+         /opt/lacylights/backend/prisma/lacylights.db-journal
+    sudo cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
+    sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+else
+    echo "~/lacylights-backup.db not found: nothing restored"
+fi
 
 # Restart service
 sudo systemctl start lacylights

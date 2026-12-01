@@ -383,19 +383,26 @@ sudo nano /etc/apticron/apticron.conf
 
 3. Restore backup:
    ```bash
+   # The dated files written by "Quick Backup" above (set YYYYMMDD)
+   DB_BACKUP=~/lacylights-db-YYYYMMDD.db
+   ENV_BACKUP=~/lacylights-env-YYYYMMDD.backup
+
    # Restore database (remove the old -wal/-shm/-journal files so SQLite
    # does not replay them onto the restored database)
    sudo systemctl stop lacylights
-   sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
-        /opt/lacylights/backend/prisma/lacylights.db-shm \
-        /opt/lacylights/backend/prisma/lacylights.db-journal
-   sudo cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
+   if [ -f "$DB_BACKUP" ]; then
+       sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+            /opt/lacylights/backend/prisma/lacylights.db-shm \
+            /opt/lacylights/backend/prisma/lacylights.db-journal
+       sudo cp "$DB_BACKUP" /opt/lacylights/backend/prisma/lacylights.db
+       # Fix permissions
+       sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+   else
+       echo "$DB_BACKUP not found: database not restored"
+   fi
 
    # Restore config
-   sudo cp ~/lacylights-env.backup /opt/lacylights/backend/.env
-
-   # Fix permissions
-   sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+   sudo cp "$ENV_BACKUP" /opt/lacylights/backend/.env
 
    # Restart
    sudo systemctl restart lacylights
@@ -499,12 +506,17 @@ sudo apt-mark hold <package>
 # Restore from backup (remove the old -wal/-shm/-journal files so SQLite
 # does not replay them onto the restored database)
 ssh pi@lacylights.local
+DB_BACKUP=~/lacylights-db-YYYYMMDD.db  # the dated file from "Quick Backup"
 sudo systemctl stop lacylights
-sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
-     /opt/lacylights/backend/prisma/lacylights.db-shm \
-     /opt/lacylights/backend/prisma/lacylights.db-journal
-sudo cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
-sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+if [ -f "$DB_BACKUP" ]; then
+    sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+         /opt/lacylights/backend/prisma/lacylights.db-shm \
+         /opt/lacylights/backend/prisma/lacylights.db-journal
+    sudo cp "$DB_BACKUP" /opt/lacylights/backend/prisma/lacylights.db
+    sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+else
+    echo "$DB_BACKUP not found: nothing restored"
+fi
 sudo systemctl start lacylights
 ```
 

@@ -342,9 +342,11 @@ list_available_versions() {
 }
 
 # Function to restore from backup
-# The tarball is a recursive tar of the whole repo dir taken before the replace,
-# so it already contains lacylights.db-journal and go's backups/ directory
-# (with modes); no extra handling is needed here.
+# For a real repo dir the tarball is a recursive tar of it taken before the
+# replace, so it already contains lacylights.db-journal and go's backups/
+# directory (with modes). When repos/lacylights-go is a symlink to backend/
+# (setup-local-pi.sh layout) the tarball holds only the link; the DB files and
+# backups/ stay at the link target, which update_repo never removes.
 restore_from_backup() {
     local backup_file="$1"
     local repo_name="$2"
