@@ -25,3 +25,18 @@ jobs:
         run: |
           sed -n '/<script>/,/<\/script>/p' release-index/index.html | sed '1d;$d' > page.js
           node --check page.js
+
+  update-script:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: ShellCheck test harness
+        run: shellcheck -x tests/update-repos-test.sh
+
+      - name: ShellCheck update and migration scripts (errors only)
+        run: shellcheck -S error scripts/update-repos.sh scripts/migrate-to-go.sh
+
+      - name: Run update-repos tests
+        run: tests/update-repos-test.sh

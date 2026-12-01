@@ -9,7 +9,19 @@ set -e  # Exit on error
 LACYLIGHTS_ROOT="/opt/lacylights"
 REPOS_DIR="$LACYLIGHTS_ROOT/repos"
 SCRIPTS_DIR="$LACYLIGHTS_ROOT/scripts"
+# Update tarballs for rollback; NOT lacylights-go's <dbdir>/backups (see
+# GO_DB_BACKUPS_DIRNAME below).
 BACKUP_DIR="$LACYLIGHTS_ROOT/backups"
+
+# lacylights-go SQLite files kept across a backend replace (exact names).
+# WAL mode (go#135) uses -wal/-shm; older rollback-journal backends can leave a
+# hot -journal after a crash. GO_DB_BACKUPS_DIRNAME is go's own pre-FK-cleanup
+# SQLite backup dir (<dbdir>/backups, go#138), unrelated to $BACKUP_DIR above.
+# On a Pi the live DB is in $LACYLIGHTS_ROOT/backend/prisma, which this script
+# never deletes, so this is defensive preservation for a DB in the repos dir.
+# Not readonly: tests/update-repos-test.sh sources this script.
+BACKEND_DB_FILES=(lacylights.db lacylights.db-shm lacylights.db-wal lacylights.db-journal)
+GO_DB_BACKUPS_DIRNAME="backups"
 LOG_FILE="$LACYLIGHTS_ROOT/logs/update.log"
 
 # Distribution server configuration
@@ -330,6 +342,9 @@ list_available_versions() {
 }
 
 # Function to restore from backup
+# The tarball is a recursive tar of the whole repo dir taken before the replace,
+# so it already contains lacylights.db-journal and go's backups/ directory
+# (with modes); no extra handling is needed here.
 restore_from_backup() {
     local backup_file="$1"
     local repo_name="$2"
@@ -411,6 +426,66 @@ restore_from_backup() {
     esac
 
     print_success "$repo_name restored from backup"
+    return 0
+}
+
+# Copy lacylights-go's SQLite files and its backups/ dir out of a repo dir.
+# Usage: preserve_backend_db_state <repo_dir> <stash_dir>
+# Missing items are skipped. Returns 1 on the first failed copy.
+preserve_backend_db_state() {
+    local repo_dir="$1"
+    local stash_dir="$2"
+    local name
+
+    for name in "${BACKEND_DB_FILES[@]}"; do
+        if [ -f "$repo_dir/$name" ]; then
+            cp "$repo_dir/$name" "$stash_dir/$name" || {
+                print_error "Failed to preserve $repo_dir/$name"
+                return 1
+            }
+        fi
+    done
+
+    # cp -a: recursive, keeps modes and mtimes (go prunes by "newest 3")
+    if [ -d "$repo_dir/$GO_DB_BACKUPS_DIRNAME" ]; then
+        cp -a "$repo_dir/$GO_DB_BACKUPS_DIRNAME" "$stash_dir/$GO_DB_BACKUPS_DIRNAME" || {
+            print_error "Failed to preserve $repo_dir/$GO_DB_BACKUPS_DIRNAME"
+            return 1
+        }
+    fi
+
+    return 0
+}
+
+# Copy the files saved by preserve_backend_db_state back into a repo dir.
+# Usage: restore_backend_db_state <stash_dir> <repo_dir>
+# A backups/ already in the repo dir is replaced (never nested). Returns 1 on
+# the first failure.
+restore_backend_db_state() {
+    local stash_dir="$1"
+    local repo_dir="$2"
+    local name
+
+    for name in "${BACKEND_DB_FILES[@]}"; do
+        if [ -f "$stash_dir/$name" ]; then
+            cp "$stash_dir/$name" "$repo_dir/$name" || {
+                print_error "Failed to restore $repo_dir/$name"
+                return 1
+            }
+        fi
+    done
+
+    if [ -d "$stash_dir/$GO_DB_BACKUPS_DIRNAME" ]; then
+        rm -rf "${repo_dir:?}/$GO_DB_BACKUPS_DIRNAME" || {
+            print_error "Failed to remove $repo_dir/$GO_DB_BACKUPS_DIRNAME before restore"
+            return 1
+        }
+        cp -a "$stash_dir/$GO_DB_BACKUPS_DIRNAME" "$repo_dir/$GO_DB_BACKUPS_DIRNAME" || {
+            print_error "Failed to restore $repo_dir/$GO_DB_BACKUPS_DIRNAME"
+            return 1
+        }
+    fi
+
     return 0
 }
 
@@ -511,16 +586,13 @@ update_repo() {
         cp "$repo_dir/.env.local" "$temp_backup/.env.local"
     fi
 
-    # For lacylights-go, back up database if using SQLite
+    # For lacylights-go, back up the SQLite DB files and go's backups/ dir
+    # (abort before any download, stop or delete if this fails)
     if [ "$repo_name" = "lacylights-go" ]; then
-        if [ -f "$repo_dir/lacylights.db" ]; then
-            cp "$repo_dir/lacylights.db" "$temp_backup/lacylights.db"
-        fi
-        if [ -f "$repo_dir/lacylights.db-shm" ]; then
-            cp "$repo_dir/lacylights.db-shm" "$temp_backup/lacylights.db-shm"
-        fi
-        if [ -f "$repo_dir/lacylights.db-wal" ]; then
-            cp "$repo_dir/lacylights.db-wal" "$temp_backup/lacylights.db-wal"
+        if ! preserve_backend_db_state "$repo_dir" "$temp_backup"; then
+            print_error "Failed to preserve $repo_name database files. Aborting update."
+            rm -rf "$temp_backup"
+            return 1
         fi
     fi
 
@@ -819,16 +891,15 @@ except Exception as e:
         cp "$temp_backup/.env.local" "$repo_dir/.env.local"
     fi
 
-    # Restore database for lacylights-go
+    # Restore database files and go's backups/ dir for lacylights-go
+    # (roll back from the tarball if this fails)
     if [ "$repo_name" = "lacylights-go" ]; then
-        if [ -f "$temp_backup/lacylights.db" ]; then
-            cp "$temp_backup/lacylights.db" "$repo_dir/lacylights.db"
-        fi
-        if [ -f "$temp_backup/lacylights.db-shm" ]; then
-            cp "$temp_backup/lacylights.db-shm" "$repo_dir/lacylights.db-shm"
-        fi
-        if [ -f "$temp_backup/lacylights.db-wal" ]; then
-            cp "$temp_backup/lacylights.db-wal" "$repo_dir/lacylights.db-wal"
+        if ! restore_backend_db_state "$temp_backup" "$repo_dir"; then
+            print_error "Failed to restore $repo_name database files"
+            print_status "Attempting to restore from backup..."
+            restore_from_backup "$backup_file" "$repo_name"
+            rm -rf "$temp_dir" "$temp_backup"
+            return 1
         fi
     fi
 
@@ -1268,5 +1339,8 @@ EOF
     esac
 }
 
-# Run main function
-main "$@"
+# Run main function only when executed (sourcing, e.g. by
+# tests/update-repos-test.sh, defines the functions only)
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi
