@@ -899,7 +899,8 @@ except Exception as e:
         if ! restore_backend_db_state "$temp_backup" "$repo_dir"; then
             print_error "Failed to restore $repo_name database files"
             print_status "Attempting to restore from backup..."
-            restore_from_backup "$backup_file" "$repo_name"
+            restore_from_backup "$backup_file" "$repo_name" ||
+                print_error "Rollback from $backup_file also failed: the lacylights service may be stopped and $repo_dir missing; restore it by hand"
             rm -rf "$temp_dir" "$temp_backup"
             return 1
         fi

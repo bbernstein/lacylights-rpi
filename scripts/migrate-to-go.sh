@@ -200,9 +200,13 @@ create_backup() {
         # best-effort hot copies that can miss or tear an in-flight write.
         # Copy the SQLite side files too; they are needed for a manual
         # recovery. Stopping Node before this backup is lacylights-rpi#77.
+        # Node creates and deletes -journal around every write, so a side
+        # file can vanish between the test and the copy. Warn and go on
+        # instead of letting set -e end the migration with no message.
         for suffix in -wal -shm -journal; do
             if [ -f "${DATABASE_PATH}${suffix}" ]; then
-                sudo cp "${DATABASE_PATH}${suffix}" "$BACKUP_SUBDIR/lacylights.db${suffix}"
+                sudo cp "${DATABASE_PATH}${suffix}" "$BACKUP_SUBDIR/lacylights.db${suffix}" ||
+                    print_warning "Could not copy lacylights.db${suffix} (it may have vanished as a write finished); skipped"
             fi
         done
         print_success "Database backed up"

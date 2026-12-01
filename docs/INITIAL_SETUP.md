@@ -341,15 +341,15 @@ sudo cat /opt/lacylights/backend/.env > ~/lacylights-backup.env
 # Database (stop the service first so the copy is complete)
 sudo systemctl stop lacylights
 # Copy only after a clean stop (see the note below)
-if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ]; then
-    echo "lacylights.db-wal still present: start and stop the service again, then copy"
+if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
+    echo "lacylights.db-wal or -journal still present: NOT backed up; start and stop the service again, then copy"
 else
     cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-backup.db
 fi
 sudo systemctl start lacylights
 ```
 
-A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it, and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` is still there after the stop, the server did not shut down cleanly: start and stop the service once more before copying.**
+A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet makes no backup: start and stop the service once more and run the copy again before you download the backup or go on.**
 
 Copy to your local machine:
 ```bash
@@ -373,7 +373,7 @@ sudo systemctl stop lacylights
 sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
      /opt/lacylights/backend/prisma/lacylights.db-shm \
      /opt/lacylights/backend/prisma/lacylights.db-journal
-cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
+sudo cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
 sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
 
 # Restart service
