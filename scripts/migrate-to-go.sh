@@ -205,14 +205,19 @@ create_backup() {
         # a side file can vanish between the test and the copy. Warn and go
         # on instead of letting set -e end the migration with no message.
         # A failed copy can leave a partial file (a truncated -journal would
-        # be replayed by a manual recovery), so remove it.
+        # be replayed by a manual recovery), so remove it. Only say the
+        # backup has no copy when that removal worked.
+        local absent_note
         for suffix in -wal -shm -journal; do
             if [ -f "${DATABASE_PATH}${suffix}" ]; then
                 if ! sudo cp "${DATABASE_PATH}${suffix}" "$BACKUP_SUBDIR/lacylights.db${suffix}"; then
-                    sudo rm -f "$BACKUP_SUBDIR/lacylights.db${suffix}" ||
+                    absent_note=" (this backup has no lacylights.db${suffix})"
+                    if ! sudo rm -f "$BACKUP_SUBDIR/lacylights.db${suffix}"; then
+                        absent_note=""
                         print_warning "Could not remove the partial copy $BACKUP_SUBDIR/lacylights.db${suffix}; delete it before any manual recovery"
+                    fi
                     if [ -e "${DATABASE_PATH}${suffix}" ]; then
-                        print_warning "Could not copy lacylights.db${suffix}; skipped (this backup has no lacylights.db${suffix})"
+                        print_warning "Could not copy lacylights.db${suffix}; skipped${absent_note}"
                     else
                         print_warning "lacylights.db${suffix} was removed during the copy (Node finished a write or closed the database); skipped"
                     fi
