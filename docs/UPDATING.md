@@ -232,8 +232,10 @@ Always backup before major updates:
 ```bash
 ssh pi@lacylights.local
 
-# Backup database
+# Backup database (stop the service first so the copy is complete)
+sudo systemctl stop lacylights
 cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-db-$(date +%Y%m%d).db
+sudo systemctl start lacylights
 
 # Backup configuration
 sudo cp /opt/lacylights/backend/.env ~/lacylights-env-$(date +%Y%m%d).backup
@@ -241,6 +243,8 @@ sudo cp /opt/lacylights/backend/.env ~/lacylights-env-$(date +%Y%m%d).backup
 # Copy to local machine
 scp pi@lacylights.local:~/lacylights-*.{db,backup} ./backups/
 ```
+
+A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it, and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` is still there after the stop, the server did not shut down cleanly: start and stop the service once more before copying.**
 
 ### Full System Backup
 
@@ -374,7 +378,12 @@ sudo nano /etc/apticron/apticron.conf
 
 3. Restore backup:
    ```bash
-   # Restore database
+   # Restore database (remove the old -wal/-shm/-journal files so SQLite
+   # does not replay them onto the restored database)
+   sudo systemctl stop lacylights
+   sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+        /opt/lacylights/backend/prisma/lacylights.db-shm \
+        /opt/lacylights/backend/prisma/lacylights.db-journal
    cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
 
    # Restore config
@@ -406,14 +415,18 @@ sudo nano /etc/apticron/apticron.conf
 
 3. Reset if necessary (CAUTION: deletes data):
    ```bash
-   # Backup first!
+   # Backup first! (stop the service so the copy is complete)
+   sudo systemctl stop lacylights
    cp /opt/lacylights/backend/prisma/lacylights.db ~/backup-before-reset.db
+   sudo systemctl start lacylights
 
    # Reset
    npx prisma migrate reset --force
 
    # Restore data if needed (copy backup back)
    ```
+
+   A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it, and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` is still there after the stop, the server did not shut down cleanly: start and stop the service once more before copying.**
 
 ### Dependency Conflicts
 
@@ -472,9 +485,13 @@ sudo apt-mark hold <package>
 ### Rollback Database
 
 ```bash
-# Restore from backup
+# Restore from backup (remove the old -wal/-shm/-journal files so SQLite
+# does not replay them onto the restored database)
 ssh pi@lacylights.local
 sudo systemctl stop lacylights
+sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+     /opt/lacylights/backend/prisma/lacylights.db-shm \
+     /opt/lacylights/backend/prisma/lacylights.db-journal
 cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
 sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
 sudo systemctl start lacylights

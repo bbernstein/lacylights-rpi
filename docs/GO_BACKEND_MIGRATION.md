@@ -118,6 +118,10 @@ If you prefer to migrate manually or need more control:
 # Create backup directory
 sudo mkdir -p /opt/lacylights/backups/manual-migration
 
+# Stop the service so the database copy is complete
+# (it stays stopped; Step 3's stop is then a no-op)
+sudo systemctl stop lacylights
+
 # Backup database
 sudo cp /opt/lacylights/backend/prisma/lacylights.db \
      /opt/lacylights/backups/manual-migration/
@@ -130,6 +134,8 @@ sudo cp /opt/lacylights/backend/.env \
 sudo cp /etc/systemd/system/lacylights.service \
      /opt/lacylights/backups/manual-migration/
 ```
+
+A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it, and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` is still there after the stop, the server did not shut down cleanly: start and stop the service once more before copying.**
 
 ### Step 2: Download Go Binary
 
@@ -165,6 +171,8 @@ sha256sum -c lacylights-server.sha256
 ```
 
 ### Step 3: Stop Node Backend
+
+The service is already stopped if you followed Step 1, so this is a no-op then.
 
 ```bash
 sudo systemctl stop lacylights
@@ -277,7 +285,11 @@ sudo cp /etc/systemd/system/lacylights.service.node-backup \
 # Reload systemd
 sudo systemctl daemon-reload
 
-# Restore database (if needed)
+# Restore database (if needed); remove the old -wal/-shm/-journal
+# files first so SQLite does not replay them onto the restored database
+sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+     /opt/lacylights/backend/prisma/lacylights.db-shm \
+     /opt/lacylights/backend/prisma/lacylights.db-journal
 sudo cp /opt/lacylights/backend/prisma/lacylights.db.pre-go-migration \
      /opt/lacylights/backend/prisma/lacylights.db
 
@@ -300,6 +312,11 @@ sudo systemctl stop lacylights
 # Restore from manual backup
 sudo cp /opt/lacylights/backups/manual-migration/lacylights.service \
      /etc/systemd/system/lacylights.service
+# Remove the old -wal/-shm/-journal files so SQLite does not replay
+# them onto the restored database
+sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+     /opt/lacylights/backend/prisma/lacylights.db-shm \
+     /opt/lacylights/backend/prisma/lacylights.db-journal
 sudo cp /opt/lacylights/backups/manual-migration/lacylights.db \
      /opt/lacylights/backend/prisma/lacylights.db
 sudo cp /opt/lacylights/backups/manual-migration/.env \
@@ -373,11 +390,16 @@ ls -la /opt/lacylights/backend/prisma/lacylights.db
 
 **If database is corrupted:**
 ```bash
-# Restore from backup
+# Restore from backup (remove the old -wal/-shm/-journal files so
+# SQLite does not replay them onto the restored database)
+sudo systemctl stop lacylights
+sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+     /opt/lacylights/backend/prisma/lacylights.db-shm \
+     /opt/lacylights/backend/prisma/lacylights.db-journal
 sudo cp /opt/lacylights/backups/manual-migration/lacylights.db \
      /opt/lacylights/backend/prisma/lacylights.db
 sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
-sudo systemctl restart lacylights
+sudo systemctl start lacylights
 ```
 
 ## New Installations

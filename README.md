@@ -760,8 +760,10 @@ ssh-copy-id pi@lacylights.local
 ```bash
 ssh pi@lacylights.local
 
-# Backup database
+# Backup database (stop the service first so the copy is complete)
+sudo systemctl stop lacylights
 cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-backup.db
+sudo systemctl start lacylights
 
 # Backup config
 sudo cp /opt/lacylights/backend/.env ~/lacylights-config.backup
@@ -770,15 +772,21 @@ sudo cp /opt/lacylights/backend/.env ~/lacylights-config.backup
 scp pi@lacylights.local:~/lacylights-* ./backups/
 ```
 
+A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it, and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` is still there after the stop, the server did not shut down cleanly: start and stop the service once more before copying.**
+
 ### Restore from Backup
 
 ```bash
 # Upload backup
-scp ./backups/lacylights-backup.sql pi@lacylights.local:~/
+scp ./backups/lacylights-backup.db pi@lacylights.local:~/
 
-# Restore
+# Restore (remove the old -wal/-shm/-journal files so SQLite
+# does not replay them onto the restored database)
 ssh pi@lacylights.local
 sudo systemctl stop lacylights
+sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+     /opt/lacylights/backend/prisma/lacylights.db-shm \
+     /opt/lacylights/backend/prisma/lacylights.db-journal
 cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
 sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
 sudo systemctl start lacylights
@@ -925,7 +933,10 @@ ssh pi@lacylights.local '~/lacylights-setup/utils/wifi-diagnostic.sh'    # WiFi 
 
 # Database
 ssh pi@lacylights.local 'sqlite3 /opt/lacylights/backend/prisma/lacylights.db'  # Connect to DB
-ssh pi@lacylights.local 'cp /opt/lacylights/backend/prisma/lacylights.db ~/backup.db'  # Backup
+# Backup: stops the service for a complete copy, then starts it again even if the copy fails.
+# If lacylights.db-wal is still there after the stop, the server did not shut down cleanly:
+# start and stop the service once more before copying.
+ssh pi@lacylights.local 'sudo systemctl stop lacylights && cp /opt/lacylights/backend/prisma/lacylights.db ~/backup.db; sudo systemctl start lacylights'  # Backup
 ```
 
 ---
