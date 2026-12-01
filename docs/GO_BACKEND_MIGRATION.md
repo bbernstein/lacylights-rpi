@@ -409,6 +409,12 @@ ls -la /opt/lacylights/backend/prisma/lacylights.db
 ```
 
 **If database is corrupted:**
+
+> **Warning:** this restores the copy taken in Step 1, before the migration.
+> Every change made since then (looks, cues, fixtures) is lost, and so is
+> anything still in the `-wal` file that the block deletes. If you have a
+> newer backup, restore that instead.
+
 ```bash
 # Restore from backup (remove the old -wal/-shm/-journal files so
 # SQLite does not replay them onto the restored database)
