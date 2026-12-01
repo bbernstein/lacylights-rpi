@@ -120,10 +120,10 @@ sudo mkdir -p /opt/lacylights/backups/manual-migration
 
 # Stop the service so the database copy is complete
 # (it stays stopped; Step 3's stop is then a no-op)
-sudo systemctl stop lacylights
-
-# Backup database, only after a clean stop (see the note below)
-if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
+# Backup database, only after a successful, clean stop (see the note below)
+if ! sudo systemctl stop lacylights; then
+    echo "stop failed: NOT backed up"
+elif [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
     echo "lacylights.db-wal or -journal still present: NOT backed up; start and stop the service again, then copy"
 else
     sudo cp /opt/lacylights/backend/prisma/lacylights.db \
@@ -291,7 +291,9 @@ sudo systemctl daemon-reload
 
 # Restore database (if needed); remove the old -wal/-shm/-journal
 # files first so SQLite does not replay them onto the restored database
-if sudo test -f /opt/lacylights/backend/prisma/lacylights.db.pre-go-migration; then
+if sudo systemctl is-active --quiet lacylights; then
+    echo "lacylights is still running: database not restored"
+elif sudo test -f /opt/lacylights/backend/prisma/lacylights.db.pre-go-migration; then
     sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
          /opt/lacylights/backend/prisma/lacylights.db-shm \
          /opt/lacylights/backend/prisma/lacylights.db-journal
@@ -322,7 +324,9 @@ sudo cp /opt/lacylights/backups/manual-migration/lacylights.service \
      /etc/systemd/system/lacylights.service
 # Remove the old -wal/-shm/-journal files so SQLite does not replay
 # them onto the restored database
-if sudo test -f /opt/lacylights/backups/manual-migration/lacylights.db; then
+if sudo systemctl is-active --quiet lacylights; then
+    echo "lacylights is still running: database not restored"
+elif sudo test -f /opt/lacylights/backups/manual-migration/lacylights.db; then
     sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
          /opt/lacylights/backend/prisma/lacylights.db-shm \
          /opt/lacylights/backend/prisma/lacylights.db-journal
@@ -404,8 +408,9 @@ ls -la /opt/lacylights/backend/prisma/lacylights.db
 ```bash
 # Restore from backup (remove the old -wal/-shm/-journal files so
 # SQLite does not replay them onto the restored database)
-sudo systemctl stop lacylights
-if sudo test -f /opt/lacylights/backups/manual-migration/lacylights.db; then
+if ! sudo systemctl stop lacylights; then
+    echo "stop failed: nothing restored"
+elif sudo test -f /opt/lacylights/backups/manual-migration/lacylights.db; then
     sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
          /opt/lacylights/backend/prisma/lacylights.db-shm \
          /opt/lacylights/backend/prisma/lacylights.db-journal

@@ -339,9 +339,10 @@ ssh pi@lacylights.local
 sudo cat /opt/lacylights/backend/.env > ~/lacylights-backup.env
 
 # Database (stop the service first so the copy is complete)
-sudo systemctl stop lacylights
-# Copy only after a clean stop (see the note below)
-if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
+# Copy only after a successful, clean stop (see the note below)
+if ! sudo systemctl stop lacylights; then
+    echo "stop failed: NOT backed up"
+elif [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
     echo "lacylights.db-wal or -journal still present: NOT backed up; start and stop the service again, then copy"
 else
     cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-backup.db
@@ -369,8 +370,9 @@ sudo chown lacylights:lacylights /opt/lacylights/backend/.env
 
 # Restore database (remove the old -wal/-shm/-journal files so SQLite
 # does not replay them onto the restored database)
-sudo systemctl stop lacylights
-if [ -f ~/lacylights-backup.db ]; then
+if ! sudo systemctl stop lacylights; then
+    echo "stop failed: nothing restored"
+elif [ -f ~/lacylights-backup.db ]; then
     sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
          /opt/lacylights/backend/prisma/lacylights.db-shm \
          /opt/lacylights/backend/prisma/lacylights.db-journal

@@ -443,10 +443,17 @@ preserve_backend_db_state() {
     # restored -journal stays writable by the lacylights service user
     for name in "${BACKEND_DB_FILES[@]}"; do
         if [ -f "$repo_dir/$name" ]; then
-            cp -p "$repo_dir/$name" "$stash_dir/$name" || {
+            if ! cp -p "$repo_dir/$name" "$stash_dir/$name"; then
+                # The backend still runs here: a file it deleted between the
+                # test and the copy (a rollback -journal after a write) is
+                # skipped like one that was never there. Any other failure aborts.
+                if [ ! -e "$repo_dir/$name" ]; then
+                    print_warning "$repo_dir/$name disappeared during the copy; skipped"
+                    continue
+                fi
                 print_error "Failed to preserve $repo_dir/$name"
                 return 1
-            }
+            fi
         fi
     done
 

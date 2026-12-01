@@ -233,9 +233,10 @@ Always backup before major updates:
 ssh pi@lacylights.local
 
 # Backup database (stop the service first so the copy is complete)
-sudo systemctl stop lacylights
-# Copy only after a clean stop (see the note below)
-if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
+# Copy only after a successful, clean stop (see the note below)
+if ! sudo systemctl stop lacylights; then
+    echo "stop failed: NOT backed up"
+elif [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
     echo "lacylights.db-wal or -journal still present: NOT backed up; start and stop the service again, then copy"
 else
     cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-db-$(date +%Y%m%d).db
@@ -389,8 +390,9 @@ sudo nano /etc/apticron/apticron.conf
 
    # Restore database (remove the old -wal/-shm/-journal files so SQLite
    # does not replay them onto the restored database)
-   sudo systemctl stop lacylights
-   if [ -f "$DB_BACKUP" ]; then
+   if ! sudo systemctl stop lacylights; then
+       echo "stop failed: nothing restored"
+   elif [ -f "$DB_BACKUP" ]; then
        sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
             /opt/lacylights/backend/prisma/lacylights.db-shm \
             /opt/lacylights/backend/prisma/lacylights.db-journal
@@ -429,10 +431,11 @@ sudo nano /etc/apticron/apticron.conf
    ```bash
    # Backup first! (stop the service so the copy is complete; it stays
    # stopped until the reset is done)
-   sudo systemctl stop lacylights
-
-   # Reset only after a clean stop and a successful backup (see the note below)
-   if [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
+   # Reset only after a successful, clean stop and a successful backup
+   # (see the note below)
+   if ! sudo systemctl stop lacylights; then
+       echo "stop failed: nothing copied or reset"
+   elif [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
        echo "lacylights.db-wal or -journal still present: start and stop the service again; nothing copied or reset"
    else
        cp /opt/lacylights/backend/prisma/lacylights.db ~/backup-before-reset.db && npx prisma migrate reset --force
@@ -507,8 +510,9 @@ sudo apt-mark hold <package>
 # does not replay them onto the restored database)
 ssh pi@lacylights.local
 DB_BACKUP=~/lacylights-db-YYYYMMDD.db  # the dated file from "Quick Backup"
-sudo systemctl stop lacylights
-if [ -f "$DB_BACKUP" ]; then
+if ! sudo systemctl stop lacylights; then
+    echo "stop failed: nothing restored"
+elif [ -f "$DB_BACKUP" ]; then
     sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
          /opt/lacylights/backend/prisma/lacylights.db-shm \
          /opt/lacylights/backend/prisma/lacylights.db-journal

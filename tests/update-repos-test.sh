@@ -261,6 +261,43 @@ test_preserve_fails_when_stash_unusable() {
     assert_ne 0 "$rc" "preserve returns non-zero when the stash is a regular file"
 }
 
+# --- A failed DB-file copy alone aborts preserve (no backups/ to fail too) ---
+test_preserve_fails_when_db_file_copy_fails() {
+    new_case "test_preserve_fails_when_db_file_copy_fails"
+    make_src "$CASE_DIR/src" dbonly
+    : > "$CASE_DIR/notadir"
+    if preserve_backend_db_state "$CASE_DIR/src" "$CASE_DIR/notadir" 2>/dev/null; then rc=0; else rc=$?; fi
+    assert_ne 0 "$rc" "preserve returns non-zero when lacylights.db (still present) cannot be copied"
+}
+
+# --- Preserve skips a side file the running backend deletes mid-copy ---
+# The cp stub deletes lacylights.db-journal right before copying it, as a
+# rollback-journal backend does after a write that lands between the -f test
+# and the copy.
+test_preserve_skips_file_that_vanishes_during_copy() {
+    new_case "test_preserve_skips_file_that_vanishes_during_copy"
+    local out
+    make_src "$CASE_DIR/src" all
+    mkdir -p "$CASE_DIR/stash"
+    cp() {
+        case "$*" in
+            *"/lacylights.db-journal "*) rm -f "$CASE_DIR/src/lacylights.db-journal" ;;
+        esac
+        command cp "$@"
+    }
+    if out=$(preserve_backend_db_state "$CASE_DIR/src" "$CASE_DIR/stash" 2>&1); then rc=0; else rc=$?; fi
+    unset -f cp
+    assert_eq 0 "$rc" "preserve returns 0 when a side file vanishes mid-copy"
+    assert_absent "$CASE_DIR/stash/lacylights.db-journal" "vanished -journal not stashed"
+    case "$out" in
+        *"lacylights.db-journal disappeared during the copy; skipped"*) pass "vanished file is reported" ;;
+        *) fail "vanished file is reported (output: $out)" ;;
+    esac
+    assert_file_content "$CASE_DIR/stash/lacylights.db" "db-main" "lacylights.db stashed"
+    assert_file_content "$CASE_DIR/stash/lacylights.db-wal" "db-wal" "-wal stashed"
+    assert_file "$CASE_DIR/stash/backups/$BAK1" "backups/ stashed after the skipped file"
+}
+
 # --- Restore fails (non-zero) when the target cannot be written ---
 test_restore_fails_when_target_unusable() {
     new_case "test_restore_fails_when_target_unusable"
@@ -332,6 +369,8 @@ test_absent_items_are_skipped_and_not_created
 test_nothing_present_is_a_noop
 test_restore_replaces_existing_backups_without_nesting
 test_preserve_fails_when_stash_unusable
+test_preserve_fails_when_db_file_copy_fails
+test_preserve_skips_file_that_vanishes_during_copy
 test_restore_fails_when_target_unusable
 test_symlinked_repo_dir_is_followed
 test_sourcing_skips_main_and_executing_runs_it
