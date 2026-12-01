@@ -350,7 +350,7 @@ fi
 sudo systemctl start lacylights
 ```
 
-A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet makes no backup: start and stop the service once more and run the copy again before you download the backup or go on.**
+A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet makes no backup: start and stop the service once more and run the copy again before you download the backup or go on.** If the file is still there after another stop, another program (for example a `sqlite3` shell) still has the database open: close it, then stop the service again. Close such programs before a restore too.
 
 Copy to your local machine:
 ```bash

@@ -119,7 +119,9 @@ If you prefer to migrate manually or need more control:
 sudo mkdir -p /opt/lacylights/backups/manual-migration
 
 # Stop the service so the database copy is complete
-# (it stays stopped; Step 3's stop is then a no-op)
+# (it stays stopped; Step 3's stop is then a no-op).
+# If you stop the migration before Step 3, run
+# `sudo systemctl start lacylights` to bring the Node backend back.
 # Backup database, only after a successful, clean stop (see the note below)
 if ! sudo systemctl stop lacylights; then
     echo "stop failed: NOT backed up"
@@ -139,7 +141,7 @@ sudo cp /etc/systemd/system/lacylights.service \
      /opt/lacylights/backups/manual-migration/
 ```
 
-A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet makes no backup: start and stop the service once more and run the copy again before you download the backup or go on.**
+A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet makes no backup: start and stop the service once more and run the copy again before you download the backup or go on.** If the file is still there after another stop, another program (for example a `sqlite3` shell) still has the database open: close it, then stop the service again. Close such programs before a restore too.
 
 ### Step 2: Download Go Binary
 
@@ -299,6 +301,7 @@ elif sudo test -f /opt/lacylights/backend/prisma/lacylights.db.pre-go-migration;
          /opt/lacylights/backend/prisma/lacylights.db-journal
     sudo cp /opt/lacylights/backend/prisma/lacylights.db.pre-go-migration \
          /opt/lacylights/backend/prisma/lacylights.db
+    sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
 else
     echo "lacylights.db.pre-go-migration not found: database not restored"
 fi
@@ -332,6 +335,7 @@ elif sudo test -f /opt/lacylights/backups/manual-migration/lacylights.db; then
          /opt/lacylights/backend/prisma/lacylights.db-journal
     sudo cp /opt/lacylights/backups/manual-migration/lacylights.db \
          /opt/lacylights/backend/prisma/lacylights.db
+    sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
 else
     echo "/opt/lacylights/backups/manual-migration/lacylights.db not found: database not restored"
 fi

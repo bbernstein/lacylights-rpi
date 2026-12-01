@@ -250,7 +250,7 @@ sudo cp /opt/lacylights/backend/.env ~/lacylights-env-$(date +%Y%m%d).backup
 scp pi@lacylights.local:~/lacylights-*.{db,backup} ./backups/
 ```
 
-A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet makes no backup: start and stop the service once more and run the copy again before you download the backup or go on.**
+A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet makes no backup: start and stop the service once more and run the copy again before you download the backup or go on.** If the file is still there after another stop, another program (for example a `sqlite3` shell) still has the database open: close it, then stop the service again. Close such programs before a restore too.
 
 ### Full System Backup
 
@@ -447,7 +447,7 @@ sudo nano /etc/apticron/apticron.conf
    sudo systemctl start lacylights
    ```
 
-   A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet neither copies nor resets (it only starts the service again): run this whole block once more. If the file is still there, do not reset.**
+   A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet neither copies nor resets (it only starts the service again): run this whole block once more. If the file is still there, do not reset.** A file that stays usually means another program (for example a `sqlite3` shell) still has the database open: close it, then run the block again. Close such programs before a restore too.
 
 ### Dependency Conflicts
 
