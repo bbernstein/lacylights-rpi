@@ -327,6 +327,36 @@ test_preserve_drops_partial_copy_of_vanished_file() {
     assert_absent "$CASE_DIR/dst/lacylights.db-journal" "no truncated -journal restored"
 }
 
+# --- A vanished file's partial stash copy that cannot be removed aborts the
+# --- preserve (a truncated file must never stay in the stash as a hot -journal)
+test_preserve_fails_when_partial_copy_cannot_be_removed() {
+    new_case "test_preserve_fails_when_partial_copy_cannot_be_removed"
+    local out
+    make_src "$CASE_DIR/src" all
+    mkdir -p "$CASE_DIR/stash"
+    cp() {
+        case "$*" in
+            *"/lacylights.db-journal "*)
+                printf 'trunc' > "$CASE_DIR/stash/lacylights.db-journal"
+                command rm -f "$CASE_DIR/src/lacylights.db-journal"
+                return 1
+                ;;
+        esac
+        command cp "$@"
+    }
+    # shellcheck disable=SC2032
+    rm() {
+        case "$*" in
+            "-f "*"/stash/lacylights.db-journal") return 1 ;;
+        esac
+        command rm "$@"
+    }
+    if out=$(preserve_backend_db_state "$CASE_DIR/src" "$CASE_DIR/stash" 2>&1); then rc=0; else rc=$?; fi
+    unset -f cp rm
+    assert_ne 0 "$rc" "preserve returns non-zero when the partial copy cannot be removed"
+    assert_output_has "$out" "Failed to remove the partial copy $CASE_DIR/stash/lacylights.db-journal" "partial-copy removal failure is reported"
+}
+
 # --- Restore fails (non-zero) when the target cannot be written ---
 test_restore_fails_when_target_unusable() {
     new_case "test_restore_fails_when_target_unusable"
@@ -365,6 +395,25 @@ test_preserve_fails_when_only_backups_copy_fails() {
     assert_ne 0 "$rc" "preserve returns non-zero when only the backups/ copy fails"
     assert_output_has "$out" "Failed to preserve $CASE_DIR/src/backups" "backups/ preserve failure is reported"
     assert_file_content "$CASE_DIR/stash/lacylights.db" "db-main" "DB files were copied before the failure"
+}
+
+# The stash stays writable here, so only the cp of a file that is still
+# present fails: preserve must abort, not skip it as vanished.
+test_preserve_fails_when_only_present_db_file_copy_fails() {
+    new_case "test_preserve_fails_when_only_present_db_file_copy_fails"
+    local out
+    make_src "$CASE_DIR/src" all
+    mkdir -p "$CASE_DIR/stash"
+    cp() {
+        case "$*" in
+            "-p "*"/lacylights.db-wal "*) return 1 ;;
+        esac
+        command cp "$@"
+    }
+    if out=$(preserve_backend_db_state "$CASE_DIR/src" "$CASE_DIR/stash" 2>&1); then rc=0; else rc=$?; fi
+    unset -f cp
+    assert_ne 0 "$rc" "preserve returns non-zero when only the -wal copy fails and -wal is still present"
+    assert_output_has "$out" "Failed to preserve $CASE_DIR/src/lacylights.db-wal" "-wal preserve failure is reported"
 }
 
 test_restore_fails_when_only_db_file_copy_fails() {
@@ -493,8 +542,10 @@ test_preserve_fails_when_stash_unusable
 test_preserve_fails_when_db_file_copy_fails
 test_preserve_skips_file_that_vanishes_during_copy
 test_preserve_drops_partial_copy_of_vanished_file
+test_preserve_fails_when_partial_copy_cannot_be_removed
 test_restore_fails_when_target_unusable
 test_preserve_fails_when_only_backups_copy_fails
+test_preserve_fails_when_only_present_db_file_copy_fails
 test_restore_fails_when_only_db_file_copy_fails
 test_restore_fails_when_only_backups_rm_fails
 test_restore_fails_when_only_backups_copy_fails

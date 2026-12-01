@@ -450,7 +450,10 @@ preserve_backend_db_state() {
                 # A partial copy left by the failed cp is removed, so restore
                 # never brings back a truncated file as a hot -journal.
                 if [ ! -e "$repo_dir/$name" ]; then
-                    rm -f "$stash_dir/$name"
+                    rm -f "$stash_dir/$name" || {
+                        print_error "Failed to remove the partial copy $stash_dir/$name"
+                        return 1
+                    }
                     print_warning "$repo_dir/$name disappeared during the copy; skipped"
                     continue
                 fi
@@ -911,9 +914,14 @@ except Exception as e:
         if ! restore_backend_db_state "$temp_backup" "$repo_dir"; then
             print_error "Failed to restore $repo_name database files"
             print_status "Attempting to restore from backup..."
-            restore_from_backup "$backup_file" "$repo_name" ||
-                print_error "Rollback from $backup_file also failed: the lacylights service may be stopped and $repo_dir missing; restore it by hand"
-            rm -rf "$temp_dir" "$temp_backup"
+            if restore_from_backup "$backup_file" "$repo_name"; then
+                rm -rf "$temp_dir" "$temp_backup"
+            else
+                # Keep the stash: with the tarball unusable it may be the
+                # only remaining copy of the DB files and backups/
+                print_error "Rollback from $backup_file also failed: the lacylights service may be stopped and $repo_dir missing; restore it by hand. The preserved DB files and backups/ are in $temp_backup"
+                rm -rf "$temp_dir"
+            fi
             return 1
         fi
     fi
