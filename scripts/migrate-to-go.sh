@@ -94,6 +94,10 @@ rollback() {
     # Restore database if backup exists
     if [ -f "${DATABASE_PATH}.pre-go-migration" ]; then
         print_info "Restoring database backup..."
+        # Clear stale SQLite side files first: a WAL left by the Go attempt or a
+        # hot journal left by Node would be replayed into the restored file on
+        # the next open and corrupt it.
+        sudo rm -f "${DATABASE_PATH}-wal" "${DATABASE_PATH}-shm" "${DATABASE_PATH}-journal"
         sudo cp "${DATABASE_PATH}.pre-go-migration" "$DATABASE_PATH"
         sudo chown lacylights:lacylights "$DATABASE_PATH"
     fi
@@ -191,6 +195,35 @@ create_backup() {
         print_info "Backing up database..."
         sudo cp "$DATABASE_PATH" "$BACKUP_SUBDIR/lacylights.db"
         sudo cp "$DATABASE_PATH" "${DATABASE_PATH}.pre-go-migration"
+        # The Node backend is still running here, so all of these copies
+        # (including .pre-go-migration, which rollback restores) are
+        # best-effort hot copies that can miss or tear an in-flight write.
+        # Copy the SQLite side files too; they are needed for a manual
+        # recovery. Stopping Node before this backup is lacylights-rpi#77.
+        # Node creates and deletes -journal around every write, and removes
+        # -wal/-shm when its last connection closes (a restart or crash), so
+        # a side file can vanish between the test and the copy. Warn and go
+        # on instead of letting set -e end the migration with no message.
+        # A failed copy can leave a partial file (a truncated -journal would
+        # be replayed by a manual recovery), so remove it. Only say the
+        # backup has no copy when that removal worked.
+        local absent_note
+        for suffix in -wal -shm -journal; do
+            if [ -f "${DATABASE_PATH}${suffix}" ]; then
+                if ! sudo cp "${DATABASE_PATH}${suffix}" "$BACKUP_SUBDIR/lacylights.db${suffix}"; then
+                    absent_note=" (this backup has no lacylights.db${suffix})"
+                    if ! sudo rm -f "$BACKUP_SUBDIR/lacylights.db${suffix}"; then
+                        absent_note=""
+                        print_warning "Could not remove the partial copy $BACKUP_SUBDIR/lacylights.db${suffix}; delete it before any manual recovery"
+                    fi
+                    if [ -e "${DATABASE_PATH}${suffix}" ]; then
+                        print_warning "Could not copy lacylights.db${suffix}; skipped${absent_note}"
+                    else
+                        print_warning "lacylights.db${suffix} was removed during the copy (Node finished a write or closed the database); skipped"
+                    fi
+                fi
+            fi
+        done
         print_success "Database backed up"
     else
         print_warning "Database not found at $DATABASE_PATH"

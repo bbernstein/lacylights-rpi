@@ -232,8 +232,18 @@ Always backup before major updates:
 ```bash
 ssh pi@lacylights.local
 
-# Backup database
-cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-db-$(date +%Y%m%d).db
+# Backup database (stop the service first so the copy is complete)
+# Copy only after a successful, clean stop (see the note below)
+if ! sudo systemctl stop lacylights; then
+    echo "stop failed: NOT backed up"
+elif [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
+    echo "lacylights.db-wal or -journal still present: NOT backed up; start and stop the service again, then copy"
+else
+    cp /opt/lacylights/backend/prisma/lacylights.db ~/lacylights-db-$(date +%Y%m%d).db
+fi
+sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 
 # Backup configuration
 sudo cp /opt/lacylights/backend/.env ~/lacylights-env-$(date +%Y%m%d).backup
@@ -241,6 +251,8 @@ sudo cp /opt/lacylights/backend/.env ~/lacylights-env-$(date +%Y%m%d).backup
 # Copy to local machine
 scp pi@lacylights.local:~/lacylights-*.{db,backup} ./backups/
 ```
+
+A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet makes no backup: start and stop the service once more and run the copy again before you download the backup or go on.** If the file is still there after another stop, another program (for example a `sqlite3` shell) still has the database open: close it, then stop the service again. Close such programs before a restore too.
 
 ### Full System Backup
 
@@ -374,17 +386,32 @@ sudo nano /etc/apticron/apticron.conf
 
 3. Restore backup:
    ```bash
-   # Restore database
-   cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
+   # The dated files written by "Quick Backup" above (set YYYYMMDD)
+   DB_BACKUP=~/lacylights-db-YYYYMMDD.db
+   ENV_BACKUP=~/lacylights-env-YYYYMMDD.backup
+
+   # Restore database (remove the old -wal/-shm/-journal files so SQLite
+   # does not replay them onto the restored database)
+   if ! sudo systemctl stop lacylights; then
+       echo "stop failed: nothing restored"
+   elif [ -f "$DB_BACKUP" ]; then
+       sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+            /opt/lacylights/backend/prisma/lacylights.db-shm \
+            /opt/lacylights/backend/prisma/lacylights.db-journal
+       sudo cp "$DB_BACKUP" /opt/lacylights/backend/prisma/lacylights.db
+       # Fix permissions
+       sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+   else
+       echo "$DB_BACKUP not found: database not restored"
+   fi
 
    # Restore config
-   sudo cp ~/lacylights-env.backup /opt/lacylights/backend/.env
-
-   # Fix permissions
-   sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+   sudo cp "$ENV_BACKUP" /opt/lacylights/backend/.env
 
    # Restart
    sudo systemctl restart lacylights
+   # The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+   if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
    ```
 
 ### Database Migration Issues
@@ -406,14 +433,27 @@ sudo nano /etc/apticron/apticron.conf
 
 3. Reset if necessary (CAUTION: deletes data):
    ```bash
-   # Backup first!
-   cp /opt/lacylights/backend/prisma/lacylights.db ~/backup-before-reset.db
-
-   # Reset
-   npx prisma migrate reset --force
+   # Backup first! (stop the service so the copy is complete; it stays
+   # stopped until the reset is done)
+   # Reset only after a successful, clean stop and a successful backup
+   # (see the note below)
+   if ! sudo systemctl stop lacylights; then
+       echo "stop failed: nothing copied or reset"
+   elif [ -e /opt/lacylights/backend/prisma/lacylights.db-wal ] || [ -e /opt/lacylights/backend/prisma/lacylights.db-journal ]; then
+       echo "lacylights.db-wal or -journal still present: start and stop the service again; nothing copied or reset"
+   else
+       cp /opt/lacylights/backend/prisma/lacylights.db ~/backup-before-reset.db && npx prisma migrate reset --force
+   fi
 
    # Restore data if needed (copy backup back)
+
+   # Start the service again
+   sudo systemctl start lacylights
+   # The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+   if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
    ```
+
+   A clean stop folds `lacylights.db-wal` into `lacylights.db` and deletes it (an older rollback-journal backend deletes `lacylights.db-journal` after every write), and a copy taken while the service runs can miss recent changes. **If `lacylights.db-wal` or `lacylights.db-journal` is still there after the stop, the server did not shut down cleanly and the snippet neither copies nor resets (it only starts the service again): run this whole block once more. If the file is still there, do not reset.** A file that stays usually means another program (for example a `sqlite3` shell) still has the database open: close it, then run the block again. Close such programs before a restore too.
 
 ### Dependency Conflicts
 
@@ -472,12 +512,24 @@ sudo apt-mark hold <package>
 ### Rollback Database
 
 ```bash
-# Restore from backup
+# Restore from backup (remove the old -wal/-shm/-journal files so SQLite
+# does not replay them onto the restored database)
 ssh pi@lacylights.local
-sudo systemctl stop lacylights
-cp ~/lacylights-backup.db /opt/lacylights/backend/prisma/lacylights.db
-sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+DB_BACKUP=~/lacylights-db-YYYYMMDD.db  # the dated file from "Quick Backup"
+if ! sudo systemctl stop lacylights; then
+    echo "stop failed: nothing restored"
+elif [ -f "$DB_BACKUP" ]; then
+    sudo rm -f /opt/lacylights/backend/prisma/lacylights.db-wal \
+         /opt/lacylights/backend/prisma/lacylights.db-shm \
+         /opt/lacylights/backend/prisma/lacylights.db-journal
+    sudo cp "$DB_BACKUP" /opt/lacylights/backend/prisma/lacylights.db
+    sudo chown lacylights:lacylights /opt/lacylights/backend/prisma/lacylights.db
+else
+    echo "$DB_BACKUP not found: nothing restored"
+fi
 sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 ```
 
 ## Best Practices
