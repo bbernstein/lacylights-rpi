@@ -339,6 +339,98 @@ test_restore_fails_when_target_unusable() {
     assert_ne 0 "$rc" "restore returns non-zero when the target is a regular file"
 }
 
+# --- Each failure branch on its own: only one copy (or the rm) fails, every
+# --- other step succeeds. A cp/rm stub fails just that call.
+# assert_output_has <output> <text> <message>
+assert_output_has() {
+    case "$1" in
+        *"$2"*) pass "$3" ;;
+        *) fail "$3 (output: $1)" ;;
+    esac
+}
+
+test_preserve_fails_when_only_backups_copy_fails() {
+    new_case "test_preserve_fails_when_only_backups_copy_fails"
+    local out
+    make_src "$CASE_DIR/src" all
+    mkdir -p "$CASE_DIR/stash"
+    cp() {
+        case "$*" in
+            "-a "*"/backups "*"/backups") return 1 ;;
+        esac
+        command cp "$@"
+    }
+    if out=$(preserve_backend_db_state "$CASE_DIR/src" "$CASE_DIR/stash" 2>&1); then rc=0; else rc=$?; fi
+    unset -f cp
+    assert_ne 0 "$rc" "preserve returns non-zero when only the backups/ copy fails"
+    assert_output_has "$out" "Failed to preserve $CASE_DIR/src/backups" "backups/ preserve failure is reported"
+    assert_file_content "$CASE_DIR/stash/lacylights.db" "db-main" "DB files were copied before the failure"
+}
+
+test_restore_fails_when_only_db_file_copy_fails() {
+    new_case "test_restore_fails_when_only_db_file_copy_fails"
+    local out
+    make_src "$CASE_DIR/src" all
+    mkdir -p "$CASE_DIR/stash" "$CASE_DIR/dst"
+    if preserve_backend_db_state "$CASE_DIR/src" "$CASE_DIR/stash"; then rc=0; else rc=$?; fi
+    assert_eq 0 "$rc" "preserve returns 0"
+    cp() {
+        case "$*" in
+            "-p "*"/lacylights.db-wal "*) return 1 ;;
+        esac
+        command cp "$@"
+    }
+    if out=$(restore_backend_db_state "$CASE_DIR/stash" "$CASE_DIR/dst" 2>&1); then rc=0; else rc=$?; fi
+    unset -f cp
+    assert_ne 0 "$rc" "restore returns non-zero when only the -wal copy fails"
+    assert_output_has "$out" "Failed to restore $CASE_DIR/dst/lacylights.db-wal" "-wal restore failure is reported"
+}
+
+test_restore_fails_when_only_backups_rm_fails() {
+    new_case "test_restore_fails_when_only_backups_rm_fails"
+    local out
+    make_src "$CASE_DIR/src" all
+    mkdir -p "$CASE_DIR/stash" "$CASE_DIR/dst/backups"
+    echo "stale" > "$CASE_DIR/dst/backups/stale.bak"
+    if preserve_backend_db_state "$CASE_DIR/src" "$CASE_DIR/stash"; then rc=0; else rc=$?; fi
+    assert_eq 0 "$rc" "preserve returns 0"
+    # The stub only has to shadow the plain `rm -rf` inside
+    # restore_backend_db_state; the sourced script's sudo/find/xargs rm calls
+    # never run here.
+    # shellcheck disable=SC2032
+    rm() {
+        case "$*" in
+            "-rf "*"/dst/backups") return 1 ;;
+        esac
+        command rm "$@"
+    }
+    if out=$(restore_backend_db_state "$CASE_DIR/stash" "$CASE_DIR/dst" 2>&1); then rc=0; else rc=$?; fi
+    unset -f rm
+    assert_ne 0 "$rc" "restore returns non-zero when only the old backups/ cannot be removed"
+    assert_output_has "$out" "Failed to remove $CASE_DIR/dst/backups before restore" "backups/ removal failure is reported"
+    assert_absent "$CASE_DIR/dst/backups/backups" "no nested backups/backups after the failed removal"
+}
+
+test_restore_fails_when_only_backups_copy_fails() {
+    new_case "test_restore_fails_when_only_backups_copy_fails"
+    local out
+    make_src "$CASE_DIR/src" all
+    mkdir -p "$CASE_DIR/stash" "$CASE_DIR/dst"
+    if preserve_backend_db_state "$CASE_DIR/src" "$CASE_DIR/stash"; then rc=0; else rc=$?; fi
+    assert_eq 0 "$rc" "preserve returns 0"
+    cp() {
+        case "$*" in
+            "-a "*"/backups "*"/backups") return 1 ;;
+        esac
+        command cp "$@"
+    }
+    if out=$(restore_backend_db_state "$CASE_DIR/stash" "$CASE_DIR/dst" 2>&1); then rc=0; else rc=$?; fi
+    unset -f cp
+    assert_ne 0 "$rc" "restore returns non-zero when only the backups/ copy fails"
+    assert_output_has "$out" "Failed to restore $CASE_DIR/dst/backups" "backups/ restore failure is reported"
+    assert_file_content "$CASE_DIR/dst/lacylights.db" "db-main" "DB files were restored before the failure"
+}
+
 # --- setup-local-pi.sh layout: repos/lacylights-go is a symlink to backend/ ---
 test_symlinked_repo_dir_is_followed() {
     new_case "test_symlinked_repo_dir_is_followed"
@@ -402,6 +494,10 @@ test_preserve_fails_when_db_file_copy_fails
 test_preserve_skips_file_that_vanishes_during_copy
 test_preserve_drops_partial_copy_of_vanished_file
 test_restore_fails_when_target_unusable
+test_preserve_fails_when_only_backups_copy_fails
+test_restore_fails_when_only_db_file_copy_fails
+test_restore_fails_when_only_backups_rm_fails
+test_restore_fails_when_only_backups_copy_fails
 test_symlinked_repo_dir_is_followed
 test_sourcing_skips_main_and_executing_runs_it
 
