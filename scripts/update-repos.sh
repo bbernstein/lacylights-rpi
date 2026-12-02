@@ -22,6 +22,8 @@ BACKUP_DIR="$LACYLIGHTS_ROOT/backups"
 # Not readonly: tests/update-repos-test.sh sources this script.
 BACKEND_DB_FILES=(lacylights.db lacylights.db-shm lacylights.db-wal lacylights.db-journal)
 GO_DB_BACKUPS_DIRNAME="backups"
+# Suffix of the copy of backend/lacylights-server saved before a go update
+BACKEND_PREV_SUFFIX=".prev"
 LOG_FILE="$LACYLIGHTS_ROOT/logs/update.log"
 
 # Distribution server configuration
@@ -341,37 +343,72 @@ list_available_versions() {
     fi
 }
 
-# Function to restore from backup
+# Save the backend binary before a go update replaces it.
+# Usage: stash_backend_binary <binary> <prev>
+# Anything already at <prev> is removed first, so the copy never goes through
+# an old symlink. cp -p keeps owner, mode and mtime. On failure nothing partial
+# is left at <prev>; returns 1.
+stash_backend_binary() {
+    local binary="$1"
+    local prev="$2"
+
+    if ! rm -f "$prev" || ! cp -p "$binary" "$prev"; then
+        rm -f "$prev" 2>/dev/null || true
+        print_error "Failed to save $binary as $prev"
+        return 1
+    fi
+    return 0
+}
+
+# Put the binary saved by stash_backend_binary back.
+# Usage: restore_backend_binary <prev> <binary>
+# A rename, not a copy: cp fails with "Text file busy" while the binary runs.
+# Returns 1 on the first failure.
+restore_backend_binary() {
+    local prev="$1"
+    local binary="$2"
+
+    if ! mv -f "$prev" "$binary"; then
+        print_error "Failed to restore $binary; run: sudo mv $prev $binary && sudo systemctl restart lacylights"
+        return 1
+    fi
+    if ! chmod +x "$binary"; then
+        print_error "Restored $binary but could not make it executable; run: sudo chmod +x $binary && sudo systemctl restart lacylights"
+        return 1
+    fi
+    # Use full path for sudoers compatibility
+    if ! sudo chown lacylights:lacylights "$binary"; then
+        print_error "Restored $binary but could not set its owner; run: sudo chown lacylights:lacylights $binary && sudo systemctl restart lacylights"
+        return 1
+    fi
+    return 0
+}
+
+# Start the backend service. A unit that hit its start limit stays "failed" and
+# systemd refuses to start it until it is reset. The reset is best effort: the
+# sudoers file does not allow it, but supported updates run as root.
+start_backend() {
+    sudo -n systemctl reset-failed lacylights 2>/dev/null || true
+    sudo systemctl start lacylights || true
+}
+
+# Restore $REPOS_DIR/<repo_name> from an update tarball (files only; the caller
+# stops and starts the service).
+# Usage: restore_repo_from_tarball <backup_file> <repo_name>
 # For a real repo dir the tarball is a recursive tar of it taken before the
 # replace, so it already contains lacylights.db-journal and go's backups/
 # directory (with modes). When repos/lacylights-go is a symlink to backend/
 # (setup-local-pi.sh layout) the tarball holds only the link; the DB files and
 # backups/ stay at the link target, which update_repo never removes.
-restore_from_backup() {
+restore_repo_from_tarball() {
     local backup_file="$1"
     local repo_name="$2"
     local repo_dir="$REPOS_DIR/$repo_name"
-
-    print_status "Restoring $repo_name from backup..."
 
     if [ ! -f "$backup_file" ]; then
         print_error "Backup file not found: $backup_file"
         return 1
     fi
-
-    # Stop service before restoring
-    case "$repo_name" in
-        lacylights-go)
-            if systemctl is-active --quiet lacylights; then
-                sudo systemctl stop lacylights
-            fi
-            ;;
-        lacylights-fe)
-            if systemctl is-active --quiet lacylights-frontend; then
-                sudo systemctl stop lacylights-frontend
-            fi
-            ;;
-    esac
 
     # Safety check: Only allow removal if repo_dir is within /opt/lacylights/repos/
     if [[ ! "$repo_dir" =~ ^/opt/lacylights/repos/ ]] || [ "$repo_dir" = "/" ] || [ -z "$repo_dir" ]; then
@@ -416,16 +453,63 @@ restore_from_backup() {
     fi
 
     popd >/dev/null
+    return 0
+}
+
+# Function to restore from backup
+# Usage: restore_from_backup <backup_file> <repo_name> [prev_binary]
+# The service runs backend/lacylights-server, which the tarball never holds (in
+# either layout). So for lacylights-go, prev_binary is the copy saved by
+# stash_backend_binary in THIS update; it is put back first, so a bad tarball
+# cannot block it. Never pass a .prev left by an earlier update.
+# lacylights-go is always stopped (a crash-looping unit is not "active") and
+# always started again, even when part of the restore failed.
+# Returns 0 only if every file was restored.
+restore_from_backup() {
+    local backup_file="$1"
+    local repo_name="$2"
+    local prev_binary="${3:-}"
+    local failed=0
+
+    print_status "Restoring $repo_name from backup..."
+
+    # For go a missing tarball must not block the binary restore below
+    if [ "$repo_name" != "lacylights-go" ] && [ ! -f "$backup_file" ]; then
+        print_error "Backup file not found: $backup_file"
+        return 1
+    fi
+
+    # Stop service before restoring
+    case "$repo_name" in
+        lacylights-go)
+            sudo systemctl stop lacylights || true
+            ;;
+        lacylights-fe)
+            if systemctl is-active --quiet lacylights-frontend; then
+                sudo systemctl stop lacylights-frontend
+            fi
+            ;;
+    esac
+
+    if [ -n "$prev_binary" ]; then
+        restore_backend_binary "$prev_binary" "$LACYLIGHTS_ROOT/backend/lacylights-server" || failed=1
+    fi
+
+    restore_repo_from_tarball "$backup_file" "$repo_name" || failed=1
 
     # Start service
     case "$repo_name" in
         lacylights-go)
-            sudo systemctl start lacylights || true
+            start_backend
             ;;
         lacylights-fe)
-            sudo systemctl start lacylights-frontend || true
+            if [ "$failed" -eq 0 ]; then
+                sudo systemctl start lacylights-frontend || true
+            fi
             ;;
     esac
+
+    [ "$failed" -eq 0 ] || return 1
 
     print_success "$repo_name restored from backup"
     return 0
@@ -545,6 +629,8 @@ EOF
 update_repo() {
     local repo_name="$1"
     local target_version="$2"  # Can be "latest" or specific version like "v1.2.3"
+    # The binary saved by this run, for the go rollback (empty: none saved)
+    local backend_prev=""
 
     # Validate repo_name against whitelist
     case "$repo_name" in
@@ -1094,17 +1180,6 @@ except Exception as e:
             local backend_dir="$LACYLIGHTS_ROOT/backend"
             if [ -d "$backend_dir" ]; then
                 print_status "Deploying binary to backend directory..."
-                # Copy the binary to the backend directory
-                if cp lacylights-server "$backend_dir/lacylights-server"; then
-                    chmod +x "$backend_dir/lacylights-server"
-                    sudo chown lacylights:lacylights "$backend_dir/lacylights-server"
-                    print_success "Go backend binary deployed to $backend_dir"
-                else
-                    print_error "Failed to copy binary to backend directory"
-                    popd >/dev/null
-                    restore_from_backup "$backup_file" "$repo_name"
-                    return 1
-                fi
             else
                 print_warning "Backend directory $backend_dir not found, creating it..."
                 if ! mkdir -p "$backend_dir"; then
@@ -1114,16 +1189,35 @@ except Exception as e:
                     return 1
                 fi
                 sudo chown lacylights:lacylights "$backend_dir"
-                if cp lacylights-server "$backend_dir/lacylights-server"; then
-                    chmod +x "$backend_dir/lacylights-server"
-                    sudo chown lacylights:lacylights "$backend_dir/lacylights-server"
-                    print_success "Go backend binary deployed to $backend_dir"
-                else
-                    print_error "Failed to copy binary to backend directory"
+            fi
+
+            # Save the old binary: the tarball does not hold it
+            local backend_binary="$backend_dir/lacylights-server"
+            local backend_prev_path="$backend_binary$BACKEND_PREV_SUFFIX"
+            if [ -f "$backend_binary" ]; then
+                if ! stash_backend_binary "$backend_binary" "$backend_prev_path"; then
+                    print_status "Attempting to restore from backup..."
                     popd >/dev/null
                     restore_from_backup "$backup_file" "$repo_name"
                     return 1
                 fi
+                backend_prev="$backend_prev_path"
+            else
+                # A leftover from an earlier update is not this install's binary
+                rm -f "$backend_prev_path" || true
+                print_warning "No existing backend binary to save; a failed start cannot be rolled back"
+            fi
+
+            # Copy the binary to the backend directory
+            if cp lacylights-server "$backend_binary"; then
+                chmod +x "$backend_binary"
+                sudo chown lacylights:lacylights "$backend_binary"
+                print_success "Go backend binary deployed to $backend_dir"
+            else
+                print_error "Failed to copy binary to backend directory"
+                popd >/dev/null
+                restore_from_backup "$backup_file" "$repo_name" "$backend_prev"
+                return 1
             fi
         else
             print_error "Go backend binary not found in archive"
@@ -1199,8 +1293,7 @@ except Exception as e:
     print_status "Starting $repo_name service..."
     case "$repo_name" in
         lacylights-go)
-            # Use || true to prevent script exit on start failure
-            sudo systemctl start lacylights || true
+            start_backend
             # Retry with exponential backoff to allow service time to start
             local retry_count=0
             local max_retries=5
@@ -1221,7 +1314,7 @@ except Exception as e:
             if [ $retry_count -eq $max_retries ]; then
                 print_error "Failed to start lacylights service after $max_retries attempts"
                 print_status "Attempting to restore from backup..."
-                restore_from_backup "$backup_file" "$repo_name"
+                restore_from_backup "$backup_file" "$repo_name" "$backend_prev"
                 return 1
             fi
             ;;
