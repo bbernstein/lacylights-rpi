@@ -481,6 +481,38 @@ sudo nano /etc/apticron/apticron.conf
 
 ## Rolling Back Updates
 
+### Automatic Backend Rollback
+
+This applies to backend updates made with `update-repos.sh` (or the web interface), not to `deploy.sh`.
+
+- Before it replaces the backend, the update keeps the previous binary as `/opt/lacylights/backend/lacylights-server.prev`.
+- After it starts the new backend, it waits about two minutes (at most four, if the backend accepts connections but does not answer) for `http://127.0.0.1:<PORT>/health`. `<PORT>` is the `PORT` in `/opt/lacylights/backend/.env` (4000 if it is not set).
+- If the backend fails or keeps restarting, the old binary is put back and started.
+- A backend that runs but does not answer yet is kept, with a warning in `/opt/lacylights/logs/update.log`. It may still be migrating its database.
+- The rollback restores the program, not the database. To restore the database too, see [Rollback Database](#rollback-database).
+
+To go back by hand after a successful update:
+
+```bash
+# Put the previous backend binary back
+ssh pi@lacylights.local
+PREV=/opt/lacylights/backend/lacylights-server.prev
+if ! sudo systemctl stop lacylights; then
+    echo "stop failed: nothing restored"
+elif sudo test -f "$PREV"; then
+    sudo mv "$PREV" /opt/lacylights/backend/lacylights-server
+    sudo chown lacylights:lacylights /opt/lacylights/backend/lacylights-server
+else
+    echo "$PREV not found: nothing restored"
+fi
+sudo systemctl reset-failed lacylights
+sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
+```
+
+After a manual rollback, the version shown by `update-repos.sh versions` still names the newer release, because `.lacylights-version` is not changed. An update to that same release would then do nothing ("already at"). To install it again later, first run `sudo rm /opt/lacylights/backend/.lacylights-version`.
+
 ### Rollback Application Code
 
 ```bash
