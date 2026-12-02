@@ -611,9 +611,11 @@ make_install() {
     # The fake units. "running" is the binary content at the last start.
     echo active > "$STATE_DIR/lacylights.state"
     echo 100 > "$STATE_DIR/lacylights.pid"
+    echo 0 > "$STATE_DIR/lacylights.polls"
     printf OLD > "$STATE_DIR/lacylights.running"
     echo active > "$STATE_DIR/lacylights-frontend.state"
     echo 200 > "$STATE_DIR/lacylights-frontend.pid"
+    printf fe > "$STATE_DIR/lacylights-frontend.running"
 }
 
 # Replaces every command that would leave the temp dir. State is kept in files
@@ -630,7 +632,7 @@ install_stubs() {
     chown() { echo "chown $*" >> "$EVENTS"; }
     get_current_platform() { echo "linux:arm64"; }
     curl() {
-        local out="" url=""
+        local out="" url="" args="$*"
         while [ $# -gt 0 ]; do
             case "$1" in
                 -o) out="$2"; shift 2 ;;
@@ -642,9 +644,10 @@ install_stubs() {
         case "$url" in
             */health)
                 echo "health $url" >> "$EVENTS"
+                echo "health-args $args" >> "$EVENTS"
                 [ "$(cat "$STATE_DIR/lacylights.state")" = active ] || return 22
                 case "$(cat "$STATE_DIR/lacylights.running")" in
-                    OLD|NEW-OK) return 0 ;;
+                    OLD|NEW-OK|NEW-RECOVER) return 0 ;;
                 esac
                 return 22
                 ;;
@@ -681,10 +684,18 @@ install_stubs() {
                 ;;
             reset-failed) [ "$state" != failed ] || echo inactive > "$state_file" ;;
             is-active)
+                stub_poll_unit "$unit"
+                state=$(cat "$state_file")
                 [ -n "$quiet" ] || echo "$state"
                 [ "$state" = active ]
                 ;;
-            show) cat "$STATE_DIR/$unit.pid" ;;
+            show)
+                cat "$STATE_DIR/$unit.pid"
+                # NEW-LOOP is a new process on every look
+                if [ "$(cat "$STATE_DIR/$unit.running")" = NEW-LOOP ]; then
+                    echo $(($(cat "$STATE_DIR/$unit.pid") + 1)) > "$STATE_DIR/$unit.pid"
+                fi
+                ;;
             *) echo "stub systemctl: unexpected call $verb $*" >&2; return 1 ;;
         esac
     }
@@ -700,15 +711,47 @@ install_stubs() {
             printf '%s' "$content" > "$STATE_DIR/$unit.running"
             case "$content" in
                 NEW-CRASH) result=failed ;;
+                NEW-RECOVER) result=activating ;;
                 OLD) [ "$OLD_START" != fail ] || result=failed ;;
             esac
         fi
+        echo 0 > "$STATE_DIR/$unit.polls"
         echo "$result" > "$STATE_DIR/$unit.state"
         if [ "$result" = active ]; then
             echo 300 > "$STATE_DIR/$unit.pid"
         else
             echo 0 > "$STATE_DIR/$unit.pid"
         fi
+    }
+    # Called by is-active: payloads whose state changes while they are watched.
+    # Counts the calls since the last start; a stopped or failed unit stays so.
+    stub_poll_unit() {
+        local unit="$1" polls state
+        [ "$unit" = lacylights ] || return 0
+        state=$(cat "$STATE_DIR/$unit.state")
+        case "$state" in
+            active|activating) ;;
+            *) return 0 ;;
+        esac
+        polls=$(($(cat "$STATE_DIR/$unit.polls") + 1))
+        echo "$polls" > "$STATE_DIR/$unit.polls"
+        case "$(cat "$STATE_DIR/$unit.running")" in
+            NEW-LATECRASH)
+                case "$polls" in
+                    1) state=active ;;
+                    2) state=activating ;;
+                    *) state=failed ;;
+                esac
+                ;;
+            NEW-FLAP) if [ $((polls % 2)) -eq 1 ]; then state=active; else state=activating; fi ;;
+            NEW-RECOVER)
+                if [ "$polls" -gt 1 ]; then
+                    state=active
+                    echo 300 > "$STATE_DIR/$unit.pid"
+                fi
+                ;;
+        esac
+        echo "$state" > "$STATE_DIR/$unit.state"
     }
 }
 
@@ -1030,6 +1073,156 @@ test_fe_rollback_unchanged() {
     assert_output_has "$OUT" "lacylights-fe restored from backup" "success is reported"
 }
 
+# is-active calls between the update's start and the rollback's stop
+count_polls_before_rollback() {
+    awk '$0 == "systemctl start lacylights" { on = 1 }
+        on && $0 == "systemctl stop lacylights" { exit }
+        on && /^systemctl is-active/ { n++ }
+        END { print n + 0 }' "$EVENTS"
+}
+
+# Active on the first look, then crashed for good: the wait ends early.
+test_go_rollback_on_late_crash() {
+    local layout polls
+    for layout in real symlink; do
+        new_case "test_go_rollback_on_late_crash_$layout"
+        run_go_update "$layout" NEW-LATECRASH || continue
+        assert_eq 1 "$RC" "update_repo returns 1"
+        assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+        assert_unit_runs OLD "service runs the old binary"
+        assert_output_has "$OUT" "lacylights failed to start" "the failed start is reported"
+        polls=$(count_polls_before_rollback)
+        if [ "$polls" -lt 10 ]; then
+            pass "a failed unit ends the wait early"
+        else
+            fail "a failed unit ends the wait early ($polls polls)"
+        fi
+    done
+}
+
+# Active on every look, but a new process each time.
+test_go_rollback_on_restart_loop() {
+    new_case "test_go_rollback_on_restart_loop"
+    run_go_update real NEW-LOOP || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_unit_runs OLD "service runs the old binary"
+    assert_output_has "$OUT" "lacylights did not stay up after 60 checks" "the restart loop is reported"
+}
+
+# Same process ID on every active look, but not active on every look.
+test_go_rollback_on_flapping_unit() {
+    new_case "test_go_rollback_on_flapping_unit"
+    run_go_update real NEW-FLAP || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_unit_runs OLD "service runs the old binary"
+    assert_output_has "$OUT" "lacylights did not stay up after 60 checks" "the flapping unit is reported"
+}
+
+# A long first migration: up the whole time, not listening yet.
+test_go_update_accepts_slow_but_stable_backend() {
+    new_case "test_go_update_accepts_slow_but_stable_backend"
+    run_go_update real NEW-SLOW || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_file_content "$BACKEND_BIN" NEW-SLOW "new binary stays"
+    assert_unit_runs NEW-SLOW "service runs the new binary"
+    assert_file_content "$ROOT/backend/.lacylights-version" v9.9.9 "version file is updated"
+    assert_output_has "$OUT" "lacylights is running but did not answer http://127.0.0.1:4000/health yet" "the missing answer is a warning"
+    assert_eq 60 "$(grep -c '^health http' "$EVENTS" || true)" "health is asked 60 times"
+    assert_eq 60 "$(grep -c '^sleep 2$' "$EVENTS" || true)" "the checks are 2 seconds apart"
+    assert_events_in_order "curl fails on HTTP errors, uses no proxy and has a time limit" \
+        "health-args -sf --noproxy * --max-time 2 -o /dev/null http://127.0.0.1:4000/health"
+}
+
+# One bad look, then healthy: no rollback.
+test_go_update_accepts_backend_that_recovers() {
+    new_case "test_go_update_accepts_backend_that_recovers"
+    run_go_update real NEW-RECOVER || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_file_content "$BACKEND_BIN" NEW-RECOVER "new binary stays"
+    assert_output_has "$OUT" "lacylights service started successfully" "the healthy start is reported"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_old_binary_fails() {
+    OLD_START=fail
+}
+
+test_go_rollback_reports_backend_still_down() {
+    new_case "test_go_rollback_reports_backend_still_down"
+    GO_UPDATE_HOOK=hook_old_binary_fails
+    run_go_update real NEW-CRASH || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_output_has "$OUT" "lacylights did not come up after the rollback" "the stopped backend is reported"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_mv_and_old_binary_fails() {
+    hook_stale_prev_and_failing_mv
+    OLD_START=fail
+}
+
+# All files were restored, so the DB stash is deleted even though the backend is
+# down (run_go_update checks that no temp dir is left).
+test_go_rollback_backend_down_keeps_return_code() {
+    new_case "test_go_rollback_backend_down_keeps_return_code"
+    GO_UPDATE_HOOK=hook_failing_mv_and_old_binary_fails
+    run_go_update real NEW-OK || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_output_has "$OUT" "lacylights did not come up after the rollback" "the stopped backend is reported"
+    assert_output_lacks "$OUT" "also failed" "the file rollback counts as done"
+}
+
+# check_backend_port <expected> <.env content as a printf format, or "-" for no file>
+check_backend_port() {
+    local expected="$1" content="$2" port
+    rm -f "$CASE_DIR/backend/.env"
+    # shellcheck disable=SC2059 # the format holds the escapes
+    [ "$content" = "-" ] || printf "$content" > "$CASE_DIR/backend/.env"
+    # As in the real script, set -e is on inside: a missing file must not end it.
+    # (After "$(...) ||" bash would ignore set -e, so switch it off out here.)
+    set +e
+    port=$(
+        set -e
+        # shellcheck disable=SC2030,SC2034
+        LACYLIGHTS_ROOT="$CASE_DIR"
+        get_backend_port 2>/dev/null
+    )
+    set -e
+    assert_eq "$expected" "$port" "port for .env '$content'"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_custom_port() {
+    echo "PORT=4100" > "$ROOT/backend/.env"
+}
+
+test_backend_health_uses_port_from_env() {
+    new_case "test_backend_health_uses_port_from_env"
+    mkdir -p "$CASE_DIR/backend"
+    check_backend_port 4000 "-"
+    check_backend_port 4000 'LOG_LEVEL=info\n'
+    check_backend_port 4100 'PORT=4100\n'
+    check_backend_port 4100 'PORT="4100"\r\n'
+    check_backend_port 4100 "export PORT='4100' # note\n"
+    check_backend_port 4100 'PORT=1\nPORT=4100\n'
+    check_backend_port 4000 '#PORT=4100\n'
+    check_backend_port 4000 'PORT=abc\n'
+    check_backend_port 4000 'MY_PORT=4100\n'
+    check_backend_port 4100 '  PORT = 4100 '
+    check_backend_port 4000 'PORT=\n'
+    check_backend_port 4000 'PORT=41 00\n'
+
+    new_case "test_backend_health_uses_port_from_env_update"
+    GO_UPDATE_HOOK=hook_custom_port
+    run_go_update real NEW-OK || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_events_in_order "health is asked on the configured port" \
+        "health http://127.0.0.1:4100/health"
+}
+
 rc=0
 test_roundtrip_preserves_all_db_files_and_backups
 test_roundtrip_keeps_modes_and_mtimes
@@ -1062,6 +1255,14 @@ test_go_update_aborts_when_old_prev_cannot_be_removed
 test_go_rollback_reports_failed_binary_restore
 test_go_rollback_without_old_binary
 test_fe_rollback_unchanged
+test_go_rollback_on_late_crash
+test_go_rollback_on_restart_loop
+test_go_rollback_on_flapping_unit
+test_go_update_accepts_slow_but_stable_backend
+test_go_update_accepts_backend_that_recovers
+test_go_rollback_reports_backend_still_down
+test_go_rollback_backend_down_keeps_return_code
+test_backend_health_uses_port_from_env
 
 [ "$FAILURES" -eq 0 ] || { echo "$FAILURES failure(s)" >&2; exit 1; }
 echo "all tests passed"

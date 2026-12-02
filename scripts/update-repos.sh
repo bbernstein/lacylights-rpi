@@ -26,6 +26,13 @@ GO_DB_BACKUPS_DIRNAME="backups"
 BACKEND_PREV_SUFFIX=".prev"
 LOG_FILE="$LACYLIGHTS_ROOT/logs/update.log"
 
+# Wait for the backend after a start: up to 60 checks, 2 seconds apart, each
+# /health request limited to 2 seconds. Not readonly (tests source this script)
+# and not taken from the environment (this script runs as root).
+BACKEND_READY_ATTEMPTS=60
+BACKEND_READY_INTERVAL=2
+BACKEND_HEALTH_MAX_TIME=2
+
 # Distribution server configuration
 DIST_BASE_URL="https://dist.lacylights.com/releases"
 
@@ -392,6 +399,71 @@ start_backend() {
     sudo systemctl start lacylights || true
 }
 
+# Print the backend's port: the last PORT= line of backend/.env, or 4000 if the
+# file or line is missing or the value is not a number. Ignores an "export "
+# prefix, quotes, spaces, a trailing comment and CR. Never fails.
+get_backend_port() {
+    local value
+    local number='^[[:space:]]*["'\'']?([0-9]+)["'\'']?[[:space:]]*(#.*)?$'
+
+    value=$(sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}PORT[[:space:]]*=//p' \
+        "$LACYLIGHTS_ROOT/backend/.env" 2>/dev/null | tail -n 1) || true
+    if [[ "$value" =~ $number ]]; then
+        echo "${BASH_REMATCH[1]}"
+    else
+        echo 4000
+    fi
+}
+
+# Wait until the backend is up after start_backend. One is-active check is not
+# enough: a crashing Type=simple service is "active" until the crash, and again
+# after each automatic restart.
+# Returns 0 when /health answers, or (with a warning) when the service was active
+# with the same process at every check: a slow first database migration runs
+# before the backend listens, and a rollback would kill it.
+# Returns 1 at once when the unit is "failed", or after the last check if the
+# service was not stable.
+wait_for_backend_ready() {
+    local url state pid
+    local first_pid=""
+    local stable=1
+    local attempt=0
+
+    url="http://127.0.0.1:$(get_backend_port)/health"
+    print_status "Waiting for the lacylights service to answer $url..."
+
+    while [ "$attempt" -lt "$BACKEND_READY_ATTEMPTS" ]; do
+        attempt=$((attempt + 1))
+        sleep "$BACKEND_READY_INTERVAL"
+        state=$(systemctl is-active lacylights 2>/dev/null || true)
+        case "$state" in
+            failed)
+                print_error "lacylights failed to start"
+                return 1
+                ;;
+            active)
+                pid=$(systemctl show -p MainPID --value lacylights 2>/dev/null || true)
+                if curl -sf --noproxy '*' --max-time "$BACKEND_HEALTH_MAX_TIME" -o /dev/null "$url"; then
+                    print_success "lacylights service started successfully"
+                    return 0
+                fi
+                [ -n "$first_pid" ] || first_pid="$pid"
+                [ "$pid" = "$first_pid" ] || stable=0
+                ;;
+            *)
+                stable=0
+                ;;
+        esac
+    done
+
+    if [ "$stable" -eq 1 ]; then
+        print_warning "lacylights is running but did not answer $url yet (it may still be migrating its database); check: sudo journalctl -u lacylights -n 50"
+        return 0
+    fi
+    print_error "lacylights did not stay up after $BACKEND_READY_ATTEMPTS checks"
+    return 1
+}
+
 # Restore $REPOS_DIR/<repo_name> from an update tarball (files only; the caller
 # stops and starts the service).
 # Usage: restore_repo_from_tarball <backup_file> <repo_name>
@@ -464,7 +536,9 @@ restore_repo_from_tarball() {
 # cannot block it. Never pass a .prev left by an earlier update.
 # lacylights-go is always stopped (a crash-looping unit is not "active") and
 # always started again, even when part of the restore failed.
-# Returns 0 only if every file was restored.
+# Returns 0 only if every file was restored. A backend that does not come up
+# afterwards is reported but does not change the result: callers use it to decide
+# whether the preserved database copy can be deleted.
 restore_from_backup() {
     local backup_file="$1"
     local repo_name="$2"
@@ -501,6 +575,7 @@ restore_from_backup() {
     case "$repo_name" in
         lacylights-go)
             start_backend
+            wait_for_backend_ready || print_error "lacylights did not come up after the rollback; check: sudo journalctl -u lacylights -n 50"
             ;;
         lacylights-fe)
             if [ "$failed" -eq 0 ]; then
@@ -1294,25 +1369,7 @@ except Exception as e:
     case "$repo_name" in
         lacylights-go)
             start_backend
-            # Retry with exponential backoff to allow service time to start
-            local retry_count=0
-            local max_retries=5
-            local wait_time=1
-            while [ $retry_count -lt $max_retries ]; do
-                sleep $wait_time
-                if sudo systemctl is-active --quiet lacylights; then
-                    print_success "lacylights service started successfully"
-                    break
-                fi
-                retry_count=$((retry_count + 1))
-                wait_time=$((wait_time * 2))
-                if [ $retry_count -lt $max_retries ]; then
-                    print_status "Service not ready, retrying in ${wait_time}s (attempt $((retry_count + 1))/$max_retries)..."
-                fi
-            done
-
-            if [ $retry_count -eq $max_retries ]; then
-                print_error "Failed to start lacylights service after $max_retries attempts"
+            if ! wait_for_backend_ready; then
                 print_status "Attempting to restore from backup..."
                 restore_from_backup "$backup_file" "$repo_name" "$backend_prev"
                 return 1
