@@ -32,6 +32,10 @@ LOG_FILE="$LACYLIGHTS_ROOT/logs/update.log"
 BACKEND_READY_ATTEMPTS=60
 BACKEND_READY_INTERVAL=2
 BACKEND_HEALTH_MAX_TIME=2
+# A backend that never answers is kept only if this many checks in a row, up to
+# the last one, saw the same process: 30 checks, with a 2 second wait before each,
+# take at least a minute.
+BACKEND_STABLE_CHECKS=30
 
 # Distribution server configuration
 DIST_BASE_URL="https://dist.lacylights.com/releases"
@@ -421,15 +425,18 @@ get_backend_port() {
 # Wait until the backend is up after start_backend. One is-active check is not
 # enough: a crashing Type=simple service is "active" until the crash, and again
 # after each automatic restart.
-# Returns 0 when /health answers, or (with a warning) when the service was active
-# with the same process at every check: a slow first database migration runs
-# before the backend listens, and a rollback would kill it.
-# Returns 1 at once when the unit is "failed", or after the last check if the
-# service was not stable.
+# Returns 0 when /health answers, or (with a warning) when the last
+# BACKEND_STABLE_CHECKS checks all saw the service active with the same process:
+# a slow first database migration runs before the backend listens, and a rollback
+# would kill it. An earlier restart or failed check does not matter, so a backend
+# that crashed once and then runs without answering is kept (accepted).
+# Returns 1 at once when the unit is "failed", or after the last check in every
+# other case.
 wait_for_backend_ready() {
     local url state pid
-    local first_pid=""
-    local stable=1
+    local last_pid=""
+    # Checks in a row, up to now, that saw the same process
+    local same=0
     local attempt=0
 
     url="http://127.0.0.1:$(get_backend_port)/health"
@@ -450,16 +457,18 @@ wait_for_backend_ready() {
                     print_success "lacylights service started successfully"
                     return 0
                 fi
-                [ -n "$first_pid" ] || first_pid="$pid"
-                [ "$pid" = "$first_pid" ] || stable=0
+                [ "$pid" = "$last_pid" ] || same=0
+                last_pid="$pid"
+                # No process ID: this check did not see a process
+                [ -z "$pid" ] || same=$((same + 1))
                 ;;
             *)
-                stable=0
+                same=0
                 ;;
         esac
     done
 
-    if [ "$stable" -eq 1 ]; then
+    if [ "$same" -ge "$BACKEND_STABLE_CHECKS" ]; then
         print_warning "lacylights is running but did not answer $url yet (it may still be migrating its database); check: sudo journalctl -u lacylights -n 50"
         return 0
     fi

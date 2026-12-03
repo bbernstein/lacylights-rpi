@@ -690,6 +690,7 @@ install_stubs() {
                 [ "$state" = active ]
                 ;;
             show)
+                [ "$(cat "$STATE_DIR/$unit.running")" != NEW-NOPID ] || return 1
                 cat "$STATE_DIR/$unit.pid"
                 # NEW-LOOP is a new process on every look
                 if [ "$(cat "$STATE_DIR/$unit.running")" = NEW-LOOP ]; then
@@ -726,7 +727,7 @@ install_stubs() {
     # Called by is-active: payloads whose state changes while they are watched.
     # Counts the calls since the last start; a stopped or failed unit stays so.
     stub_poll_unit() {
-        local unit="$1" polls state
+        local unit="$1" polls state running
         [ "$unit" = lacylights ] || return 0
         state=$(cat "$STATE_DIR/$unit.state")
         case "$state" in
@@ -735,7 +736,21 @@ install_stubs() {
         esac
         polls=$(($(cat "$STATE_DIR/$unit.polls") + 1))
         echo "$polls" > "$STATE_DIR/$unit.polls"
-        case "$(cat "$STATE_DIR/$unit.running")" in
+        running=$(cat "$STATE_DIR/$unit.running")
+        case "$running" in
+            # Check <n> is not active, the others are (same PID)
+            NEW-BAD-AT-*) if [ "$polls" -eq "${running##*-}" ]; then state=activating; else state=active; fi ;;
+            # Active on every check, a new process from check <n> on
+            NEW-PID-AT-*) [ "$polls" -lt "${running##*-}" ] || echo 301 > "$STATE_DIR/$unit.pid" ;;
+            # Up for 4 checks, then RestartSec=10: not active for 5 checks
+            NEW-CYCLE)
+                if [ $((polls % 9)) -ge 1 ] && [ $((polls % 9)) -le 4 ]; then
+                    state=active
+                    echo $((300 + polls / 9)) > "$STATE_DIR/$unit.pid"
+                else
+                    state=activating
+                fi
+                ;;
             NEW-LATECRASH)
                 case "$polls" in
                     1) state=active ;;
@@ -1263,6 +1278,81 @@ test_go_update_accepts_slow_but_stable_backend() {
         "health-args -sf --noproxy * --max-time 2 -o /dev/null http://127.0.0.1:4000/health"
 }
 
+# Seconds waited in the checks after check <n>, up to the decision. Counts the
+# real sleep arguments.
+seconds_after_check() {
+    awk -v n="$1" '$0 == "systemctl start lacylights" { on = 1 }
+        on && $1 == "sleep" && polls >= n { total += $2 }
+        on && /^systemctl is-active/ { polls++ }
+        END { print total + 0 }' "$EVENTS"
+}
+
+# check_backend_is_kept <payload>: no answer, but the last 30 checks are good.
+check_backend_is_kept() {
+    new_case "test_go_update_keeps_$1"
+    run_go_update real "$1" || return 1
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_file_content "$BACKEND_BIN" "$1" "new binary stays"
+    assert_unit_runs "$1" "service runs the new binary"
+    assert_output_has "$OUT" "lacylights is running but did not answer http://127.0.0.1:4000/health yet" "the missing answer is a warning"
+    assert_file_content "$ROOT/backend/.lacylights-version" v9.9.9 "version file is updated"
+}
+
+# check_backend_is_rolled_back <payload>: no answer, and not 30 good checks.
+check_backend_is_rolled_back() {
+    new_case "test_go_update_rolls_back_$1"
+    run_go_update real "$1" || return 1
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_unit_runs OLD "service runs the old binary"
+    assert_output_has "$OUT" "lacylights did not stay up after 60 checks" "the unstable backend is reported"
+    assert_file_content "$ROOT/backend/.lacylights-version" v1.0.0 "version file is unchanged"
+}
+
+# One early restart or bad check, then at least 30 good checks in a row.
+test_go_update_keeps_backend_after_early_restart() {
+    local seconds
+    check_backend_is_kept NEW-BAD-AT-1 || return 0
+    check_backend_is_kept NEW-PID-AT-2 || return 0
+    # The latest that is still kept: checks 31 to 60 saw the same process
+    check_backend_is_kept NEW-PID-AT-31 || return 0
+    check_backend_is_kept NEW-BAD-AT-30 || return 0
+    seconds=$(seconds_after_check 30)
+    if [ "$seconds" -ge 60 ]; then
+        pass "the 30 good checks take at least a minute"
+    else
+        fail "the 30 good checks take at least a minute ($seconds seconds)"
+    fi
+}
+
+# A restart or bad check inside the last 30 checks.
+test_go_rollback_on_late_restart() {
+    check_backend_is_rolled_back NEW-BAD-AT-31 || return 0
+    check_backend_is_rolled_back NEW-BAD-AT-60 || return 0
+    check_backend_is_rolled_back NEW-PID-AT-32 || return 0
+    check_backend_is_rolled_back NEW-PID-AT-60 || return 0
+}
+
+# A crash loop at the speed of the real unit.
+test_go_rollback_on_slow_restart_loop() {
+    check_backend_is_rolled_back NEW-CYCLE || return 0
+}
+
+# No check got a process ID, so none saw the same process.
+test_go_rollback_without_process_id() {
+    check_backend_is_rolled_back NEW-NOPID || return 0
+}
+
+# A healthy backend is ready at the first check: no 30 checks needed.
+test_go_update_healthy_backend_is_ready_at_once() {
+    new_case "test_go_update_healthy_backend_is_ready_at_once"
+    run_go_update real NEW-OK || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_eq 1 "$(grep -c '^health http' "$EVENTS" || true)" "health is asked once"
+    assert_output_has "$OUT" "lacylights service started successfully" "the healthy start is reported"
+    assert_output_lacks "$OUT" "did not answer" "no warning"
+}
+
 # One bad look, then healthy: no rollback.
 test_go_update_accepts_backend_that_recovers() {
     new_case "test_go_update_accepts_backend_that_recovers"
@@ -1400,6 +1490,11 @@ test_go_rollback_on_late_crash
 test_go_rollback_on_restart_loop
 test_go_rollback_on_flapping_unit
 test_go_update_accepts_slow_but_stable_backend
+test_go_update_keeps_backend_after_early_restart
+test_go_rollback_on_late_restart
+test_go_rollback_on_slow_restart_loop
+test_go_rollback_without_process_id
+test_go_update_healthy_backend_is_ready_at_once
 test_go_update_accepts_backend_that_recovers
 test_go_rollback_reports_backend_still_down
 test_go_rollback_backend_down_is_not_a_success

@@ -489,11 +489,14 @@ If the Pi has a read-only root filesystem, run `sudo mount -o remount,rw /` befo
 
 - Before it replaces the backend, the update keeps the previous binary as `/opt/lacylights/backend/lacylights-server.prev`. Only one is kept: the binary from before the last such update. `deploy.sh`, the setup scripts and `migrate-to-go.sh` do not change this file.
 - After it starts the new backend, it waits up to about two minutes (at most four, if the backend accepts connections but does not answer) for `http://127.0.0.1:<PORT>/health`. `<PORT>` is the `PORT` in `/opt/lacylights/backend/.env` (4000 if it is not set).
-- If the backend fails or keeps restarting, the old binary is put back and started.
-- A backend that runs but does not answer yet is kept, with a warning in `/opt/lacylights/logs/update.log`. It may still be migrating its database.
+- If `/health` answers, the update is done at once. If systemd reports the backend as `failed`, the old binary is put back and started at once.
+- If there is no answer after 60 checks (2 seconds between checks), the last 30 checks decide. They take at least a minute.
+  - All 30 saw the same process running: the new backend is kept, with a warning in `/opt/lacylights/logs/update.log`. It may still be migrating its database.
+  - Any of the 30 saw a restart or a stopped backend: the old binary is put back and started.
+- So a backend that crashes once and then runs without answering is kept. If the log has the warning "is running but did not answer", and the backend still does not answer after the migration had time to finish, look at `sudo journalctl -u lacylights -n 50` and go back by hand (see below).
 - The rollback restores the program, not the database. To restore the database too, see [Rollback Database](#rollback-database).
 - The frontend is not rolled back. If you updated both, put the matching frontend back with `sudo /opt/lacylights/scripts/update-repos.sh update lacylights-fe vX.Y.Z`.
-- The web page can say that the update timed out while it is still running. Do not turn the Pi off. First look at the end of `/opt/lacylights/logs/update.log`.
+- The web page can say that the update timed out while it is still running. Do not turn the Pi off, and do not start another update (also not over SSH) until this one ends: a second update at the same time can overwrite the saved binary. First look at the end of `/opt/lacylights/logs/update.log`.
 - After a failed update, the next one from the web page may not start. If nothing new appears in the log, run `sudo systemctl reset-failed lacylights-self-update` and try again.
 
 To go back by hand after a successful update (not if `deploy.sh`, a setup script or `migrate-to-go.sh` has replaced the backend since that update: the saved binary is then older than the one before that change). The newer release may already have changed (migrated) the database. If the old program does not work with it, also follow [Rollback Database](#rollback-database).
@@ -527,6 +530,8 @@ Do not delete the file: the web interface then no longer lists the backend, and 
 
 ### If a Backend Update Was Interrupted
 
+If the Pi has a read-only root filesystem, run `sudo mount -o remount,rw /` before the commands in this section. A restart makes it read-only again. See [READ_ONLY_FILESYSTEM.md](READ_ONLY_FILESYSTEM.md).
+
 If the Pi loses power or restarts during a backend update, no rollback runs. The same can happen if you started the update over SSH and the connection dropped. Each update saves whatever program it finds as `.prev`. So if you run the update again, a new program that does not work can replace the saved old one.
 
 **Before you run any update again** (also from the web page), make sure that none is still running, and keep copies of both programs:
@@ -541,15 +546,11 @@ if pgrep -af 'update-repos[.]sh'; then
 else
     sudo mkdir "$KEEP" &&
         sudo cp -p "$BACKEND/lacylights-server" "$BACKEND/lacylights-server.prev" "$KEEP/"
-    sudo ls -l "$KEEP"
-    grep -E 'Updating lacylights-go to|Deploying binary to backend directory' /opt/lacylights/logs/update.log | tail -n 5
+    sudo ls -l --full-time "$KEEP" "$BACKEND/.lacylights-version"
 fi
 ```
 
-The last log line shows which of the two is the old program:
-
-- `Deploying binary to backend directory`: it is `lacylights-server.prev`.
-- `Updating lacylights-go to`: it is `lacylights-server`, because the update had not replaced it yet. The `.prev` is then from an earlier update: do not use it.
+The line of `.lacylights-version` shows when the last accepted update finished (it wrote that file). The old program is the copy dated at most 5 minutes before that time. If no copy fits, or both do, do not guess: download the old program instead (see below). Do not use the messages in `update.log` to decide: a later try can hide the interrupted one.
 
 A power cut can damage a file that was just written. Do not use a copy that is empty or much smaller than the other one.
 
@@ -559,14 +560,18 @@ Now run the update again. If it works, delete the `kept-...` folder. If it fails
 
 ```bash
 ssh pi@lacylights.local
-# Shows the last release that worked (the file only changes after a good update)
+# Shows the last release whose update was accepted. Write it down.
 cat /opt/lacylights/backend/.lacylights-version
 # Replace vA.B.C with the release that failed. Without this step, the update says
 # "already at" and does nothing.
 echo vA.B.C | sudo tee /opt/lacylights/backend/.lacylights-version
-# Replace vX.Y.Z with the release that worked
+# Replace vX.Y.Z with the release that worked (normally the one you wrote down)
 sudo /opt/lacylights/scripts/update-repos.sh update lacylights-go vX.Y.Z
 ```
+
+An update is also accepted, with a warning in `update.log`, if the backend ran but never answered. If that happened with the release you wrote down, use an older release.
+
+If the last command fails (for example, no internet), write the release that you wrote down back into the file. If you do not, the web page shows the failed release as installed.
 
 The newer release may already have changed (migrated) the database. If the old program does not work with it, also follow [Rollback Database](#rollback-database).
 
