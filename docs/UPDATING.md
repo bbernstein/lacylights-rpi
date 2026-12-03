@@ -481,6 +481,122 @@ sudo nano /etc/apticron/apticron.conf
 
 ## Rolling Back Updates
 
+### Automatic Backend Rollback
+
+This applies to backend updates made with `update-repos.sh` (or the web interface), not to `deploy.sh`.
+
+If the Pi has a read-only root filesystem, run `sudo mount -o remount,rw /` before any command in this section that changes a file. See [READ_ONLY_FILESYSTEM.md](READ_ONLY_FILESYSTEM.md).
+
+The Pi needs the `update-repos.sh` that has this rollback. Updates, including those from the web page, never replace that script. To check:
+
+```bash
+ssh pi@lacylights.local "sudo grep -q BACKEND_PREV_SUFFIX /opt/lacylights/scripts/update-repos.sh && echo ok"
+```
+
+If this does not print `ok`, copy the new script to the Pi (not while an update is running):
+
+```bash
+# On your development machine, in lacylights-rpi
+scp scripts/update-repos.sh pi@lacylights.local:
+ssh pi@lacylights.local "sudo install -o lacylights -g lacylights -m 755 update-repos.sh /opt/lacylights/scripts/update-repos.sh"
+```
+
+How it works:
+
+- Before it replaces the backend, the update keeps the previous binary as `/opt/lacylights/backend/lacylights-server.prev`. Only one is kept: the binary from before the last such update. `deploy.sh`, the setup scripts and `migrate-to-go.sh` do not change this file.
+- After it starts the new backend, it waits up to about two minutes (at most four, if the backend accepts connections but does not answer) for `http://127.0.0.1:<PORT>/health`. `<PORT>` is the `PORT` in `/opt/lacylights/backend/.env` (4000 if it is not set).
+- If `/health` answers, the update is done at once. If systemd reports the backend as `failed`, the old binary is put back and started at once.
+- If there is no answer after 60 checks (2 seconds between checks), the last 30 checks decide. They take at least a minute.
+  - All 30 saw the same process running: the new backend is kept, with a warning in `/opt/lacylights/logs/update.log`. It may still be migrating its database.
+  - Any of the 30 saw a restart or a stopped backend: the old binary is put back and started.
+- So a backend that crashes once and then runs without answering is kept. If the log has the warning "is running but did not answer", and the backend still does not answer after the migration had time to finish, look at `sudo journalctl -u lacylights -n 50` and go back by hand (see below).
+- The rollback restores the program, not the database. To restore the database too, see [Rollback Database](#rollback-database).
+- The frontend is not rolled back. If you updated both, put the matching frontend back with `sudo /opt/lacylights/scripts/update-repos.sh update lacylights-fe vX.Y.Z`.
+- The web page can say that the update timed out while it is still running. Do not turn the Pi off, and do not start another update (also not over SSH) until this one ends: a second update at the same time can overwrite the saved binary. First look at the end of `/opt/lacylights/logs/update.log`.
+- After a failed update, the next one from the web page may not start. If nothing new appears in the log, run `sudo systemctl reset-failed lacylights-self-update` and try again.
+
+To go back by hand after a successful update (not if `deploy.sh`, a setup script or `migrate-to-go.sh` has replaced the backend since that update: the saved binary is then older than the one before that change). The newer release may already have changed (migrated) the database. If the old program does not work with it, also follow [Rollback Database](#rollback-database).
+
+```bash
+# Put the previous backend binary back
+ssh pi@lacylights.local
+PREV=/opt/lacylights/backend/lacylights-server.prev
+if ! sudo systemctl stop lacylights; then
+    echo "stop failed: nothing restored"
+elif sudo test -f "$PREV"; then
+    sudo mv "$PREV" /opt/lacylights/backend/lacylights-server || echo "mv failed: nothing restored"
+    sudo chown lacylights:lacylights /opt/lacylights/backend/lacylights-server
+else
+    echo "$PREV not found: nothing restored"
+fi
+sudo systemctl reset-failed lacylights
+sudo systemctl start lacylights
+# The stop also stopped the GPIO recovery button (it Requires= lacylights): start it again
+if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
+```
+
+These steps do not change `.lacylights-version`, so it still names the newer release, and an update to that same release would do nothing ("already at"). Write the version that you put back into the file:
+
+```bash
+# Replace vX.Y.Z with the release that you put back
+echo vX.Y.Z | sudo tee /opt/lacylights/backend/.lacylights-version
+```
+
+Do not delete the file: the web interface then no longer lists the backend, and cannot update it.
+
+### If a Backend Update Was Interrupted
+
+If the Pi has a read-only root filesystem, run `sudo mount -o remount,rw /` before the commands in this section. A restart makes it read-only again. See [READ_ONLY_FILESYSTEM.md](READ_ONLY_FILESYSTEM.md).
+
+If the Pi loses power or restarts during a backend update, no rollback runs. The same can happen if you started the update over SSH and the connection dropped. Each update saves whatever program it finds as `.prev`. So if you run the update again, a new program that does not work can replace the saved old one.
+
+**Before you run any update again** (also from the web page), make sure that none is still running, and keep copies of both programs:
+
+```bash
+# Keep copies that no update changes (safe to run more than once)
+ssh pi@lacylights.local
+BACKEND=/opt/lacylights/backend
+KEEP="$BACKEND/kept-$(date +%Y%m%d-%H%M%S)"
+if pgrep -af 'update-repos[.]sh'; then
+    echo "an update is still running: wait until it ends, nothing copied"
+else
+    sudo mkdir "$KEEP" &&
+        sudo cp -p "$BACKEND/lacylights-server" "$BACKEND/lacylights-server.prev" "$KEEP/"
+    sudo ls -l --full-time "$KEEP" "$BACKEND/.lacylights-version"
+fi
+```
+
+The line of `.lacylights-version` shows when the last accepted update finished (it wrote that file). The old program is the copy dated at most 5 minutes before that time. Do not guess: download the old program instead (see below) if no copy fits, if both fit, or if you wrote `.lacylights-version` by hand since that update (its date is then wrong). Do not use the messages in `update.log` to decide: a later try can hide the interrupted one.
+
+A power cut can damage a file that was just written. Do not use a copy that is empty or much smaller than the other one.
+
+Now run the update again.
+
+- If the update works and the web page works again, delete the `kept-...` folder. Keep it as long as the backend does not answer: an update that ends with the warning "is running but did not answer" also counts as updated.
+- If the update says "lacylights-go directory not found", it was interrupted while it replaced that folder. Run `sudo mkdir -p /opt/lacylights/repos/lacylights-go` and try again. What was in the folder is in a `lacylights-go_backup_...` file in `/opt/lacylights/backups`, from the time of the interrupted update.
+- If the backend does not run, or still does not answer after a database migration had time to finish, put the old program back: use the commands in [Automatic Backend Rollback](#automatic-backend-rollback), but set `PREV` to your copy, for example `PREV=/opt/lacylights/backend/kept-20260101-120000/lacylights-server.prev`.
+
+**If the old program is already lost**, download it again. This needs an internet connection and a published release. If you installed the old program with `deploy.sh`, see [Rollback Application Code](#rollback-application-code) instead.
+
+```bash
+ssh pi@lacylights.local
+# Shows the last release whose update was accepted. Write it down.
+cat /opt/lacylights/backend/.lacylights-version
+# Replace vA.B.C with the release that failed. Without this step, the update says
+# "already at" and does nothing.
+echo vA.B.C | sudo tee /opt/lacylights/backend/.lacylights-version
+# Replace vX.Y.Z with the release that worked (normally the one you wrote down)
+sudo /opt/lacylights/scripts/update-repos.sh update lacylights-go vX.Y.Z
+```
+
+An update is also accepted, with a warning in `update.log`, if the backend ran but never answered. If that happened with the release you wrote down, use an older release.
+
+If the file shows `unknown` or does not exist, choose a release from the list that `/opt/lacylights/scripts/update-repos.sh available lacylights-go` prints.
+
+If the last command says "lacylights-go directory not found", create the folder as described above and run it again. If it fails for another reason (for example, no internet), write the release that you wrote down back into the file. If you do not, the web page shows the failed release as installed.
+
+The newer release may already have changed (migrated) the database. If the old program does not work with it, also follow [Rollback Database](#rollback-database).
+
 ### Rollback Application Code
 
 ```bash

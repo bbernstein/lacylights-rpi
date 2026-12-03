@@ -8,6 +8,10 @@
 # SQLite backup directory (<dbdir>/backups, go#138) across a backend replace.
 # That directory is NOT the update script's tarball dir ($LACYLIGHTS_ROOT/backups).
 #
+# Also runs update_repo and restore_from_backup end to end on a re-rooted copy with
+# stubbed systemd, sudo and network: the go rollback must put the old backend
+# binary back.
+#
 # Usage: tests/update-repos-test.sh
 
 set -euo pipefail
@@ -531,6 +535,961 @@ test_sourcing_skips_main_and_executing_runs_it() {
     fi
 }
 
+# --- update_repo / restore_from_backup on a re-rooted copy of the script ---
+#
+# The tests below run the real functions in a subshell, on a copy of the script
+# with every /opt/lacylights replaced by a temp dir. Network, systemd, sudo and
+# chown are stubs. Nothing touches the host.
+
+OLD_MTIME_STAMP=202001010000
+# Optional function run in the subshell just before the tested command: it can
+# change the install, or replace a command with one that fails.
+GO_UPDATE_HOOK=""
+# "fail" makes the OLD binary fail at once when it is started.
+OLD_START=ok
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+# Portable mtime in epoch seconds: GNU stat, then BSD stat.
+mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
+
+# make_install <real|symlink> <payload>
+# Builds a Pi install in $ROOT, a go release holding <payload> in $CASE_DIR/dist
+# and the re-rooted script. Returns 1 (and fails the test) if the copy could
+# still touch /opt/lacylights.
+make_install() {
+    local layout="$1" payload="$2" sha
+    ROOT="$CASE_DIR/root"
+    EVENTS="$CASE_DIR/events"
+    COPY="$CASE_DIR/update-repos.sh"
+    BACKEND_BIN="$ROOT/backend/lacylights-server"
+    # Seen by the stubs, which run inside the sourced copy
+    STATE_DIR="$CASE_DIR/state"
+    mkdir -p "$CASE_DIR/tmp" "$CASE_DIR/dist" "$STATE_DIR" \
+        "$ROOT/repos" "$ROOT/logs" "$ROOT/backend"
+    : > "$EVENTS"
+
+    # The script uses the path as a regex too, so only plain characters and "."
+    case "$ROOT" in
+        *[!A-Za-z0-9/._-]*)
+            fail "temp root has characters the re-rooted copy cannot use: $ROOT"
+            return 1
+            ;;
+    esac
+    sed "s|/opt/lacylights|$ROOT|g" "$SCRIPT" > "$COPY"
+    if grep -q "/opt/lacylights" "$COPY"; then
+        fail "re-rooted copy has no /opt/lacylights left"
+        return 1
+    fi
+
+    # The running install: OLD, mode 775, a fixed old mtime
+    printf OLD > "$BACKEND_BIN"
+    chmod 775 "$BACKEND_BIN"
+    touch -t "$OLD_MTIME_STAMP" "$BACKEND_BIN" "$CASE_DIR/ref"
+    echo v1.0.0 > "$ROOT/backend/.lacylights-version"
+    if [ "$layout" = symlink ]; then
+        ln -s "$ROOT/backend" "$ROOT/repos/lacylights-go"
+    else
+        mkdir "$ROOT/repos/lacylights-go"
+        cp -p "$BACKEND_BIN" "$ROOT/repos/lacylights-go/lacylights-server"
+    fi
+
+    # The release: a flat archive with one platform binary
+    printf '%s' "$payload" > "$CASE_DIR/dist/lacylights-linux-arm64"
+    chmod 755 "$CASE_DIR/dist/lacylights-linux-arm64"
+    tar -czf "$CASE_DIR/dist/go.tar.gz" -C "$CASE_DIR/dist" lacylights-linux-arm64
+    sha=$(sha256_of "$CASE_DIR/dist/go.tar.gz")
+    printf '{"version":"9.9.9","platforms":[{"os":"linux","arch":"arm64","url":"https://dist.invalid/go.tar.gz","sha256":"%s"}]}' \
+        "$sha" > "$CASE_DIR/dist/go.json"
+
+    # The fake units. "running" is the binary content at the last start.
+    echo active > "$STATE_DIR/lacylights.state"
+    echo 100 > "$STATE_DIR/lacylights.pid"
+    echo 0 > "$STATE_DIR/lacylights.polls"
+    printf OLD > "$STATE_DIR/lacylights.running"
+    echo active > "$STATE_DIR/lacylights-frontend.state"
+    echo 200 > "$STATE_DIR/lacylights-frontend.pid"
+    printf fe > "$STATE_DIR/lacylights-frontend.running"
+}
+
+# Replaces every command that would leave the temp dir. State is kept in files
+# because the script also calls the stubs from $(...) subshells.
+# shellcheck disable=SC2317,SC2329 # called by the sourced copy
+install_stubs() {
+    mktemp() { command mktemp -d "$CASE_DIR/tmp/XXXXXX"; }
+    sudo() {
+        [ "${1:-}" != "-n" ] || shift
+        "$@"
+    }
+    sleep() { echo "sleep $*" >> "$EVENTS"; }
+    # shellcheck disable=SC2032
+    chown() { echo "chown $*" >> "$EVENTS"; }
+    # Logs what the file held at that moment
+    # shellcheck disable=SC2032
+    sync() { echo "sync $* $(cat "$1" 2>/dev/null || true)" >> "$EVENTS"; }
+    get_current_platform() { echo "linux:arm64"; }
+    curl() {
+        local out="" url="" args="$*"
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -o) out="$2"; shift 2 ;;
+                --noproxy|--max-time) shift 2 ;;
+                -*) shift ;;
+                *) url="$1"; shift ;;
+            esac
+        done
+        case "$url" in
+            */health)
+                echo "health $url" >> "$EVENTS"
+                echo "health-args $args" >> "$EVENTS"
+                [ "$(cat "$STATE_DIR/lacylights.state")" = active ] || return 22
+                case "$(cat "$STATE_DIR/lacylights.running")" in
+                    OLD|NEW-OK|NEW-RECOVER) return 0 ;;
+                esac
+                return 22
+                ;;
+            */9.9.9.json) command cp "$CASE_DIR/dist/go.json" "$out" ;;
+            */go.tar.gz) command cp "$CASE_DIR/dist/go.tar.gz" "$out" ;;
+            *) echo "stub curl: unexpected url $url" >&2; return 22 ;;
+        esac
+    }
+    # shellcheck disable=SC2032
+    systemctl() {
+        local verb="$1" unit="" quiet="" state_file state arg
+        echo "systemctl $*" >> "$EVENTS"
+        shift
+        for arg in "$@"; do
+            case "$arg" in
+                --quiet) quiet=1 ;;
+                lacylights|lacylights-frontend) unit="$arg" ;;
+            esac
+        done
+        if [ -z "$unit" ]; then
+            echo "stub systemctl: unexpected call $verb $*" >&2
+            return 1
+        fi
+        state_file="$STATE_DIR/$unit.state"
+        state=$(cat "$state_file")
+        case "$verb" in
+            start) stub_start_unit "$unit" ;;
+            stop)
+                # systemd leaves a failed unit failed
+                if [ "$state" != failed ]; then
+                    echo inactive > "$state_file"
+                    echo 0 > "$STATE_DIR/$unit.pid"
+                fi
+                ;;
+            reset-failed) [ "$state" != failed ] || echo inactive > "$state_file" ;;
+            is-active)
+                stub_poll_unit "$unit"
+                state=$(cat "$state_file")
+                [ -n "$quiet" ] || echo "$state"
+                [ "$state" = active ]
+                ;;
+            show)
+                [ "$(cat "$STATE_DIR/$unit.running")" != NEW-NOPID ] || return 1
+                cat "$STATE_DIR/$unit.pid"
+                # NEW-LOOP is a new process on every look
+                if [ "$(cat "$STATE_DIR/$unit.running")" = NEW-LOOP ]; then
+                    echo $(($(cat "$STATE_DIR/$unit.pid") + 1)) > "$STATE_DIR/$unit.pid"
+                fi
+                ;;
+            *) echo "stub systemctl: unexpected call $verb $*" >&2; return 1 ;;
+        esac
+    }
+    # Decides by the content of the binary that the unit would run
+    stub_start_unit() {
+        local unit="$1" content="" result=active
+        if [ "$(cat "$STATE_DIR/$unit.state")" = failed ]; then
+            echo "stub systemctl: $unit hit its start limit" >&2
+            return 1
+        fi
+        if [ "$unit" = lacylights ]; then
+            content=$(cat "$BACKEND_BIN" 2>/dev/null || true)
+            printf '%s' "$content" > "$STATE_DIR/$unit.running"
+            case "$content" in
+                NEW-CRASH) result=failed ;;
+                NEW-RECOVER) result=activating ;;
+                OLD) [ "$OLD_START" != fail ] || result=failed ;;
+            esac
+        fi
+        echo 0 > "$STATE_DIR/$unit.polls"
+        echo "$result" > "$STATE_DIR/$unit.state"
+        if [ "$result" = active ]; then
+            echo 300 > "$STATE_DIR/$unit.pid"
+        else
+            echo 0 > "$STATE_DIR/$unit.pid"
+        fi
+    }
+    # Called by is-active: payloads whose state changes while they are watched.
+    # Counts the calls since the last start; a stopped or failed unit stays so.
+    stub_poll_unit() {
+        local unit="$1" polls state running
+        [ "$unit" = lacylights ] || return 0
+        state=$(cat "$STATE_DIR/$unit.state")
+        case "$state" in
+            active|activating) ;;
+            *) return 0 ;;
+        esac
+        polls=$(($(cat "$STATE_DIR/$unit.polls") + 1))
+        echo "$polls" > "$STATE_DIR/$unit.polls"
+        running=$(cat "$STATE_DIR/$unit.running")
+        case "$running" in
+            # Check <n> is not active, the others are (same PID)
+            NEW-BAD-AT-*) if [ "$polls" -eq "${running##*-}" ]; then state=activating; else state=active; fi ;;
+            # Active on every check, a new process from check <n> on
+            NEW-PID-AT-*) [ "$polls" -lt "${running##*-}" ] || echo 301 > "$STATE_DIR/$unit.pid" ;;
+            # Up for 4 checks, then RestartSec=10: not active for 5 checks
+            NEW-CYCLE)
+                if [ $((polls % 9)) -ge 1 ] && [ $((polls % 9)) -le 4 ]; then
+                    state=active
+                    echo $((300 + polls / 9)) > "$STATE_DIR/$unit.pid"
+                else
+                    state=activating
+                fi
+                ;;
+            NEW-LATECRASH)
+                case "$polls" in
+                    1) state=active ;;
+                    2) state=activating ;;
+                    *) state=failed ;;
+                esac
+                ;;
+            NEW-FLAP) if [ $((polls % 2)) -eq 1 ]; then state=active; else state=activating; fi ;;
+            NEW-RECOVER)
+                if [ "$polls" -gt 1 ]; then
+                    state=active
+                    echo 300 > "$STATE_DIR/$unit.pid"
+                fi
+                ;;
+        esac
+        echo "$state" > "$STATE_DIR/$unit.state"
+    }
+}
+
+# run_rerooted <function> <args...>: runs a function of the re-rooted copy.
+# Sets RC and OUT, and clears GO_UPDATE_HOOK.
+run_rerooted() {
+    rm -f "$CASE_DIR/rc"
+    (
+        umask 022
+        # shellcheck source=/dev/null
+        source "$COPY"
+        install_stubs
+        [ -z "$GO_UPDATE_HOOK" ] || "$GO_UPDATE_HOOK"
+        # Called from "if", like main does
+        if "$@"; then echo 0; else echo "$?"; fi > "$CASE_DIR/rc" 2> "$CASE_DIR/out"
+    ) 2> "$CASE_DIR/harness-errors" || true
+    if [ -s "$CASE_DIR/rc" ]; then
+        RC=$(tail -n 1 "$CASE_DIR/rc")
+    else
+        RC="died: $(cat "$CASE_DIR/harness-errors" "$CASE_DIR/out" 2>/dev/null || true)"
+    fi
+    OUT=$(cat "$CASE_DIR/out" 2>/dev/null || true)
+    GO_UPDATE_HOOK=""
+}
+
+# run_go_update <real|symlink> <payload>: a go update from v1.0.0 to v9.9.9.
+run_go_update() {
+    make_install "$1" "$2" || return 1
+    run_rerooted update_repo lacylights-go v9.9.9
+    assert_empty_dir "$CASE_DIR/tmp" "no temp dirs left behind"
+}
+
+# assert_events_in_order <message> <line>...: each line appears in the events
+# log, after the one before it.
+assert_events_in_order() {
+    local message="$1" line event
+    shift
+    while IFS= read -r event; do
+        [ $# -gt 0 ] || break
+        [ "$event" != "$1" ] || shift
+    done < "$EVENTS"
+    if [ $# -eq 0 ]; then
+        pass "$message"
+    else
+        line="$1"
+        fail "$message (missing or too early: '$line'; events: $(tr '\n' ';' < "$EVENTS"))"
+    fi
+}
+
+assert_no_event() {
+    local event="$1" message="$2"
+    if grep -qxF "$event" "$EVENTS"; then
+        fail "$message (found '$event')"
+    else
+        pass "$message"
+    fi
+}
+
+assert_unit_runs() {
+    assert_eq "active $1" \
+        "$(cat "$STATE_DIR/lacylights.state") $(cat "$STATE_DIR/lacylights.running")" "$2"
+}
+
+assert_output_lacks() {
+    case "$1" in
+        *"$2"*) fail "$3 (output: $1)" ;;
+        *) pass "$3" ;;
+    esac
+}
+
+# A crash-looping new binary: the old one is back and running.
+check_go_rollback_restores_old_binary() {
+    local layout="$1"
+    run_go_update "$layout" NEW-CRASH || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_eq 775 "$(mode_of "$BACKEND_BIN")" "old binary keeps mode 775"
+    assert_eq "$(mtime_of "$CASE_DIR/ref")" "$(mtime_of "$BACKEND_BIN")" "old binary keeps its mtime"
+    assert_absent "$BACKEND_BIN.prev" "saved binary was renamed back"
+    # The deploy step logs the same chown before the first start
+    assert_events_in_order "rollback stops the service, then sets the owner, then starts it" \
+        "systemctl start lacylights" \
+        "systemctl stop lacylights" \
+        "chown lacylights:lacylights $BACKEND_BIN" \
+        "systemctl start lacylights"
+    assert_events_in_order "a stop follows the first start" \
+        "systemctl start lacylights" "systemctl stop lacylights"
+    assert_unit_runs OLD "service runs the old binary"
+    assert_file_content "$ROOT/backend/.lacylights-version" v1.0.0 "version file is unchanged"
+    assert_output_has "$OUT" "lacylights-go restored from backup" "rollback success is reported"
+    if [ "$layout" = symlink ]; then
+        if [ -L "$ROOT/repos/lacylights-go" ]; then
+            assert_eq "$ROOT/backend" "$(readlink "$ROOT/repos/lacylights-go")" "repos/lacylights-go links to backend again"
+        else
+            fail "repos/lacylights-go is a symlink again"
+        fi
+    else
+        assert_file_content "$ROOT/repos/lacylights-go/lacylights-server" OLD "repos/lacylights-go holds the old binary"
+    fi
+}
+
+test_go_rollback_restores_old_binary_real_dir() {
+    new_case "test_go_rollback_restores_old_binary_real_dir"
+    check_go_rollback_restores_old_binary real
+}
+
+test_go_rollback_restores_old_binary_symlink() {
+    new_case "test_go_rollback_restores_old_binary_symlink"
+    check_go_rollback_restores_old_binary symlink
+}
+
+test_go_update_success_keeps_prev() {
+    local layout
+    for layout in real symlink; do
+        new_case "test_go_update_success_keeps_prev_$layout"
+        run_go_update "$layout" NEW-OK || continue
+        assert_eq 0 "$RC" "update_repo returns 0"
+        assert_file_content "$BACKEND_BIN" NEW-OK "new binary is in backend/"
+        assert_file_content "$BACKEND_BIN.prev" OLD "old binary is kept as .prev"
+        assert_eq 775 "$(mode_of "$BACKEND_BIN.prev" 2>/dev/null || true)" ".prev keeps mode 775"
+        assert_file_content "$ROOT/backend/.lacylights-version" v9.9.9 "version file is updated"
+        assert_unit_runs NEW-OK "service runs the new binary"
+    done
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_log_binary_copy() {
+    # shellcheck disable=SC2032
+    cp() {
+        case "$*" in
+            *" $BACKEND_BIN") echo "copy to $BACKEND_BIN" >> "$EVENTS" ;;
+        esac
+        command cp "$@"
+    }
+}
+
+# A power cut after the new binary is copied must not lose the saved one.
+test_go_update_flushes_prev_before_copy() {
+    new_case "test_go_update_flushes_prev_before_copy"
+    GO_UPDATE_HOOK=hook_log_binary_copy
+    run_go_update real NEW-OK || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_events_in_order "the whole saved binary is flushed, then the new one is copied" \
+        "sync $BACKEND_BIN.prev OLD" \
+        "copy to $BACKEND_BIN"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_sync() {
+    # shellcheck disable=SC2032
+    sync() { return 1; }
+}
+
+test_go_update_continues_when_flush_fails() {
+    new_case "test_go_update_continues_when_flush_fails"
+    GO_UPDATE_HOOK=hook_failing_sync
+    run_go_update real NEW-OK || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_file_content "$BACKEND_BIN" NEW-OK "new binary is in backend/"
+    assert_file_content "$BACKEND_BIN.prev" OLD "old binary is kept as .prev"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_stale_prev_and_failing_mv() {
+    printf STALE > "$BACKEND_BIN.prev"
+    # shellcheck disable=SC2032
+    mv() {
+        case "$*" in
+            */extract" "*) return 1 ;;
+        esac
+        command mv "$@"
+    }
+}
+
+# A .prev from an earlier update must not replace the current binary.
+test_go_rollback_ignores_stale_prev() {
+    new_case "test_go_rollback_ignores_stale_prev"
+    GO_UPDATE_HOOK=hook_stale_prev_and_failing_mv
+    run_go_update real NEW-OK || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_output_has "$OUT" "Failed to move extracted files" "the update failed before the save"
+    assert_file_content "$BACKEND_BIN" OLD "current binary stays"
+    assert_file_content "$BACKEND_BIN.prev" STALE "leftover .prev is untouched"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_prev_is_symlink() {
+    printf VICTIM > "$CASE_DIR/victim"
+    ln -s "$CASE_DIR/victim" "$BACKEND_BIN.prev"
+}
+
+test_go_update_replaces_stale_prev() {
+    new_case "test_go_update_replaces_stale_prev"
+    GO_UPDATE_HOOK=hook_prev_is_symlink
+    run_go_update real NEW-OK || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_file_content "$CASE_DIR/victim" VICTIM "the link target is unchanged"
+    if [ -L "$BACKEND_BIN.prev" ]; then
+        fail ".prev is a regular file"
+    else
+        pass ".prev is a regular file"
+    fi
+    assert_file_content "$BACKEND_BIN.prev" OLD ".prev holds the old binary"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_backup_extract() {
+    # shellcheck disable=SC2032
+    tar() {
+        case "$*" in
+            "-xzf $ROOT/backups/"*) return 1 ;;
+        esac
+        command tar "$@"
+    }
+}
+
+test_go_rollback_survives_bad_tarball() {
+    new_case "test_go_rollback_survives_bad_tarball"
+    GO_UPDATE_HOOK=hook_failing_backup_extract
+    run_go_update real NEW-CRASH || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_output_has "$OUT" "Failed to restore from backup" "the tarball failure is reported"
+    assert_output_lacks "$OUT" "restored from backup" "no success line"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_unit_runs OLD "service runs the old binary"
+}
+
+# The backup is there when the update starts and gone before the rollback.
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_backup_vanishes() {
+    # shellcheck disable=SC2032
+    cp() {
+        command cp "$@" || return 1
+        case "$*" in
+            *" $BACKEND_BIN") rm -f "$ROOT"/backups/*.tar.gz ;;
+        esac
+    }
+}
+
+test_go_rollback_survives_missing_tarball() {
+    local layout
+    for layout in real symlink; do
+        new_case "test_go_rollback_survives_missing_tarball_$layout"
+        GO_UPDATE_HOOK=hook_backup_vanishes
+        run_go_update "$layout" NEW-CRASH || continue
+        assert_eq 1 "$RC" "update_repo returns 1"
+        assert_output_has "$OUT" "Backup file not found" "the missing tarball is reported"
+        assert_output_lacks "$OUT" "restored from backup" "no success line"
+        assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+        assert_unit_runs OLD "service runs the old binary"
+    done
+}
+
+# The tarball is gone and one step of the update fails, so the rollback fails too.
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failed_db_restore_and_no_tarball() {
+    restore_backend_db_state() {
+        rm -f "$ROOT"/backups/*.tar.gz
+        return 1
+    }
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failed_extract_move_and_no_tarball() {
+    # shellcheck disable=SC2032
+    mv() {
+        case "$*" in
+            *"/extract $ROOT/repos/"*)
+                rm -f "$ROOT"/backups/*.tar.gz
+                return 1
+                ;;
+        esac
+        command mv "$@"
+    }
+}
+
+# The backend runs again after a failed rollback: it must be stopped before any
+# database file is copied back by hand.
+test_failed_rollback_says_stop_first() {
+    local hook
+    for hook in hook_failed_db_restore_and_no_tarball hook_failed_extract_move_and_no_tarball; do
+        new_case "test_failed_rollback_says_stop_first_$hook"
+        # Not run_go_update: the saved copy is kept in a temp dir on purpose
+        make_install real NEW-OK || continue
+        GO_UPDATE_HOOK="$hook"
+        run_rerooted update_repo lacylights-go v9.9.9
+        assert_eq 1 "$RC" "update_repo returns 1"
+        assert_unit_runs OLD "service runs the old binary"
+        assert_output_has "$OUT" \
+            "restore it by hand (first run: sudo systemctl stop lacylights). The preserved" \
+            "the message says to stop the service first"
+    done
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_rollback_stop_fails() {
+    eval "stub_$(declare -f systemctl)"
+    # shellcheck disable=SC2032
+    systemctl() {
+        # The first stop belongs to the update; the new binary is in place later
+        if [ "$*" = "stop lacylights" ] && [ "$(cat "$BACKEND_BIN")" = NEW-LOOP ]; then
+            return 1
+        fi
+        stub_systemctl "$@"
+    }
+}
+
+test_go_rollback_warns_when_stop_fails() {
+    new_case "test_go_rollback_warns_when_stop_fails"
+    GO_UPDATE_HOOK=hook_rollback_stop_fails
+    run_go_update real NEW-LOOP || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_output_has "$OUT" "Could not stop lacylights" "the failed stop is reported"
+    assert_output_has "$OUT" "run: sudo systemctl restart lacylights" "the fix is printed"
+
+    new_case "test_go_rollback_warns_when_stop_fails_not"
+    run_go_update real NEW-LOOP || return 0
+    assert_output_lacks "$OUT" "Could not stop lacylights" "no warning when the stop works"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_partial_binary_copy() {
+    # shellcheck disable=SC2032
+    cp() {
+        case "$*" in
+            *" $BACKEND_BIN") printf NE > "$BACKEND_BIN"; return 1 ;;
+        esac
+        command cp "$@"
+    }
+}
+
+test_go_rollback_after_partial_binary_copy() {
+    new_case "test_go_rollback_after_partial_binary_copy"
+    GO_UPDATE_HOOK=hook_partial_binary_copy
+    run_go_update real NEW-OK || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_output_has "$OUT" "Failed to copy binary to backend directory" "the failed copy is reported"
+    assert_file_content "$BACKEND_BIN" OLD "old binary replaces the half-written one"
+    assert_unit_runs OLD "service runs the old binary"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_save() {
+    # shellcheck disable=SC2032
+    cp() {
+        case "$*" in
+            *" $BACKEND_BIN.prev") printf OL > "$BACKEND_BIN.prev"; return 1 ;;
+        esac
+        command cp "$@"
+    }
+}
+
+test_go_update_aborts_when_stash_fails() {
+    new_case "test_go_update_aborts_when_stash_fails"
+    GO_UPDATE_HOOK=hook_failing_save
+    run_go_update real NEW-OK || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_output_has "$OUT" "Failed to save $BACKEND_BIN as $BACKEND_BIN.prev" "the failed save is reported"
+    assert_file_content "$BACKEND_BIN" OLD "current binary stays"
+    assert_absent "$BACKEND_BIN.prev" "partial .prev is removed"
+    assert_unit_runs OLD "service runs the old binary"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_prev_is_directory() {
+    mkdir "$BACKEND_BIN.prev"
+}
+
+# rm -f cannot remove a directory: that counts as a failed save.
+test_go_update_aborts_when_old_prev_cannot_be_removed() {
+    new_case "test_go_update_aborts_when_old_prev_cannot_be_removed"
+    GO_UPDATE_HOOK=hook_prev_is_directory
+    run_go_update real NEW-OK || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_output_has "$OUT" "Failed to save $BACKEND_BIN as $BACKEND_BIN.prev" "the failed save is reported"
+    assert_file_content "$BACKEND_BIN" OLD "current binary stays"
+    assert_empty_dir "$BACKEND_BIN.prev" "nothing was copied into the directory"
+    assert_unit_runs OLD "service runs the old binary"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_binary_restore() {
+    # shellcheck disable=SC2032
+    mv() {
+        case "$*" in
+            "-f $BACKEND_BIN.prev "*) return 1 ;;
+        esac
+        command mv "$@"
+    }
+}
+
+test_go_rollback_reports_failed_binary_restore() {
+    new_case "test_go_rollback_reports_failed_binary_restore"
+    GO_UPDATE_HOOK=hook_failing_binary_restore
+    run_go_update real NEW-CRASH || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_output_has "$OUT" "sudo mv $BACKEND_BIN.prev $BACKEND_BIN" "the manual fix is printed"
+    assert_file_content "$BACKEND_BIN.prev" OLD "saved binary is still there"
+    assert_output_lacks "$OUT" "restored from backup" "no success line"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_chmod() {
+    # shellcheck disable=SC2032
+    chmod() { return 1; }
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_chown() {
+    # shellcheck disable=SC2032
+    chown() { return 1; }
+}
+
+# check_printed_fix <step> <hook> <command>: when <step> of the restore fails, the
+# printed commands are <command> (@BIN@ is the backend binary), then reset-failed,
+# then restart.
+check_printed_fix() {
+    local step="$1" hook="$2" command="$3"
+    new_case "test_failed_binary_restore_prints_full_fix_$step"
+    make_install real NEW-OK || return 0
+    printf OLD > "$BACKEND_BIN.prev"
+    GO_UPDATE_HOOK="$hook"
+    run_rerooted restore_backend_binary "$BACKEND_BIN.prev" "$BACKEND_BIN"
+    assert_eq 1 "$RC" "failed $step returns 1"
+    assert_output_has "$OUT" \
+        "run: ${command//@BIN@/$BACKEND_BIN} && sudo systemctl reset-failed lacylights && sudo systemctl restart lacylights" \
+        "failed $step: the printed fix resets the start limit before the restart"
+}
+
+test_failed_binary_restore_prints_full_fix() {
+    check_printed_fix mv hook_failing_binary_restore "sudo mv @BIN@.prev @BIN@"
+    check_printed_fix chmod hook_failing_chmod "sudo chmod +x @BIN@"
+    check_printed_fix chown hook_failing_chown "sudo chown lacylights:lacylights @BIN@"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_no_old_binary() {
+    rm -f "$BACKEND_BIN"
+    printf STALE > "$BACKEND_BIN.prev"
+}
+
+test_go_rollback_without_old_binary() {
+    new_case "test_go_rollback_without_old_binary"
+    GO_UPDATE_HOOK=hook_no_old_binary
+    run_go_update real NEW-CRASH || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_absent "$BACKEND_BIN.prev" "stale .prev is removed"
+    assert_ne STALE "$(cat "$BACKEND_BIN" 2>/dev/null || true)" "stale .prev is not restored"
+    assert_output_has "$OUT" "No existing backend binary to save" "the missing safety net is reported"
+}
+
+# The fe rollback keeps its order and results: it starts the service only after
+# a successful restore. (Passes before the go change too: guards the refactor.)
+test_fe_rollback_unchanged() {
+    new_case "test_fe_rollback_unchanged_missing"
+    make_install real NEW-OK || return 0
+    run_rerooted restore_from_backup "$CASE_DIR/missing.tar.gz" lacylights-fe
+    assert_eq 1 "$RC" "missing backup returns 1"
+    assert_output_has "$OUT" "Backup file not found" "missing backup is reported"
+    assert_no_event "systemctl stop lacylights-frontend" "missing backup: no stop"
+    assert_no_event "systemctl start lacylights-frontend" "missing backup: no start"
+
+    new_case "test_fe_rollback_unchanged_bad"
+    make_install real NEW-OK || return 0
+    echo "not a tarball" > "$CASE_DIR/bad.tar.gz"
+    run_rerooted restore_from_backup "$CASE_DIR/bad.tar.gz" lacylights-fe
+    assert_eq 1 "$RC" "bad backup returns 1"
+    assert_events_in_order "bad backup: the service is stopped" "systemctl stop lacylights-frontend"
+    assert_no_event "systemctl start lacylights-frontend" "bad backup: no start"
+
+    # A good backup, with the service already stopped
+    new_case "test_fe_rollback_unchanged_good"
+    make_install real NEW-OK || return 0
+    mkdir -p "$CASE_DIR/src/lacylights-fe"
+    echo fe-old > "$CASE_DIR/src/lacylights-fe/marker"
+    tar -czf "$CASE_DIR/good.tar.gz" -C "$CASE_DIR/src" lacylights-fe
+    echo inactive > "$STATE_DIR/lacylights-frontend.state"
+    run_rerooted restore_from_backup "$CASE_DIR/good.tar.gz" lacylights-fe
+    assert_eq 0 "$RC" "good backup returns 0"
+    assert_file_content "$ROOT/repos/lacylights-fe/marker" fe-old "good backup is restored"
+    assert_no_event "systemctl stop lacylights-frontend" "inactive service is not stopped"
+    assert_events_in_order "good backup: the service is started" "systemctl start lacylights-frontend"
+    assert_output_has "$OUT" "lacylights-fe restored from backup" "success is reported"
+}
+
+# is-active calls between the update's start and the rollback's stop
+count_polls_before_rollback() {
+    awk '$0 == "systemctl start lacylights" { on = 1 }
+        on && $0 == "systemctl stop lacylights" { exit }
+        on && /^systemctl is-active/ { n++ }
+        END { print n + 0 }' "$EVENTS"
+}
+
+# Active on the first look, then crashed for good: the wait ends early.
+test_go_rollback_on_late_crash() {
+    local layout polls
+    for layout in real symlink; do
+        new_case "test_go_rollback_on_late_crash_$layout"
+        run_go_update "$layout" NEW-LATECRASH || continue
+        assert_eq 1 "$RC" "update_repo returns 1"
+        assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+        assert_unit_runs OLD "service runs the old binary"
+        assert_output_has "$OUT" "lacylights failed to start" "the failed start is reported"
+        polls=$(count_polls_before_rollback)
+        if [ "$polls" -lt 10 ]; then
+            pass "a failed unit ends the wait early"
+        else
+            fail "a failed unit ends the wait early ($polls polls)"
+        fi
+    done
+}
+
+# Active on every look, but a new process each time.
+test_go_rollback_on_restart_loop() {
+    new_case "test_go_rollback_on_restart_loop"
+    run_go_update real NEW-LOOP || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_unit_runs OLD "service runs the old binary"
+    assert_output_has "$OUT" "lacylights did not stay up after 60 checks" "the restart loop is reported"
+}
+
+# Same process ID on every active look, but not active on every look.
+test_go_rollback_on_flapping_unit() {
+    new_case "test_go_rollback_on_flapping_unit"
+    run_go_update real NEW-FLAP || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_unit_runs OLD "service runs the old binary"
+    assert_output_has "$OUT" "lacylights did not stay up after 60 checks" "the flapping unit is reported"
+}
+
+# A long first migration: up the whole time, not listening yet.
+test_go_update_accepts_slow_but_stable_backend() {
+    new_case "test_go_update_accepts_slow_but_stable_backend"
+    run_go_update real NEW-SLOW || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_file_content "$BACKEND_BIN" NEW-SLOW "new binary stays"
+    assert_unit_runs NEW-SLOW "service runs the new binary"
+    assert_file_content "$ROOT/backend/.lacylights-version" v9.9.9 "version file is updated"
+    assert_output_has "$OUT" "lacylights is running but did not answer http://127.0.0.1:4000/health yet" "the missing answer is a warning"
+    assert_eq 60 "$(grep -c '^health http' "$EVENTS" || true)" "health is asked 60 times"
+    assert_eq 60 "$(grep -c '^sleep 2$' "$EVENTS" || true)" "the checks are 2 seconds apart"
+    assert_events_in_order "curl fails on HTTP errors, uses no proxy and has a time limit" \
+        "health-args -sf --noproxy * --max-time 2 -o /dev/null http://127.0.0.1:4000/health"
+}
+
+# Seconds waited in the checks after check <n>, up to the decision. Counts the
+# real sleep arguments.
+seconds_after_check() {
+    awk -v n="$1" '$0 == "systemctl start lacylights" { on = 1 }
+        on && $1 == "sleep" && polls >= n { total += $2 }
+        on && /^systemctl is-active/ { polls++ }
+        END { print total + 0 }' "$EVENTS"
+}
+
+# check_backend_is_kept <payload>: no answer, but the last 30 checks are good.
+check_backend_is_kept() {
+    new_case "test_go_update_keeps_$1"
+    run_go_update real "$1" || return 1
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_file_content "$BACKEND_BIN" "$1" "new binary stays"
+    assert_unit_runs "$1" "service runs the new binary"
+    assert_output_has "$OUT" "lacylights is running but did not answer http://127.0.0.1:4000/health yet" "the missing answer is a warning"
+    assert_file_content "$ROOT/backend/.lacylights-version" v9.9.9 "version file is updated"
+}
+
+# check_backend_is_rolled_back <payload>: no answer, and not 30 good checks.
+check_backend_is_rolled_back() {
+    new_case "test_go_update_rolls_back_$1"
+    run_go_update real "$1" || return 1
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_unit_runs OLD "service runs the old binary"
+    assert_output_has "$OUT" "lacylights did not stay up after 60 checks" "the unstable backend is reported"
+    assert_file_content "$ROOT/backend/.lacylights-version" v1.0.0 "version file is unchanged"
+}
+
+# One early restart or bad check, then at least 30 good checks in a row.
+test_go_update_keeps_backend_after_early_restart() {
+    local seconds
+    check_backend_is_kept NEW-BAD-AT-1 || return 0
+    check_backend_is_kept NEW-PID-AT-2 || return 0
+    # The latest that is still kept: checks 31 to 60 saw the same process
+    check_backend_is_kept NEW-PID-AT-31 || return 0
+    check_backend_is_kept NEW-BAD-AT-30 || return 0
+    seconds=$(seconds_after_check 30)
+    if [ "$seconds" -ge 60 ]; then
+        pass "the 30 good checks take at least a minute"
+    else
+        fail "the 30 good checks take at least a minute ($seconds seconds)"
+    fi
+}
+
+# A restart or bad check inside the last 30 checks.
+test_go_rollback_on_late_restart() {
+    check_backend_is_rolled_back NEW-BAD-AT-31 || return 0
+    check_backend_is_rolled_back NEW-BAD-AT-60 || return 0
+    check_backend_is_rolled_back NEW-PID-AT-32 || return 0
+    check_backend_is_rolled_back NEW-PID-AT-60 || return 0
+}
+
+# A crash loop at the speed of the real unit.
+test_go_rollback_on_slow_restart_loop() {
+    check_backend_is_rolled_back NEW-CYCLE || return 0
+}
+
+# No check got a process ID, so none saw the same process.
+test_go_rollback_without_process_id() {
+    check_backend_is_rolled_back NEW-NOPID || return 0
+}
+
+# A healthy backend is ready at the first check: no 30 checks needed.
+test_go_update_healthy_backend_is_ready_at_once() {
+    new_case "test_go_update_healthy_backend_is_ready_at_once"
+    run_go_update real NEW-OK || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_eq 1 "$(grep -c '^health http' "$EVENTS" || true)" "health is asked once"
+    assert_output_has "$OUT" "lacylights service started successfully" "the healthy start is reported"
+    assert_output_lacks "$OUT" "did not answer" "no warning"
+}
+
+# One bad look, then healthy: no rollback.
+test_go_update_accepts_backend_that_recovers() {
+    new_case "test_go_update_accepts_backend_that_recovers"
+    run_go_update real NEW-RECOVER || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_file_content "$BACKEND_BIN" NEW-RECOVER "new binary stays"
+    assert_output_has "$OUT" "lacylights service started successfully" "the healthy start is reported"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_old_binary_fails() {
+    OLD_START=fail
+}
+
+test_go_rollback_reports_backend_still_down() {
+    new_case "test_go_rollback_reports_backend_still_down"
+    GO_UPDATE_HOOK=hook_old_binary_fails
+    run_go_update real NEW-CRASH || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_output_has "$OUT" "lacylights did not come up after the rollback" "the stopped backend is reported"
+}
+
+# The files are back but the backend is down: a warning, not a success line.
+test_go_rollback_backend_down_is_not_a_success() {
+    new_case "test_go_rollback_backend_down_is_not_a_success"
+    GO_UPDATE_HOOK=hook_old_binary_fails
+    run_go_update real NEW-CRASH || return 0
+    assert_output_has "$OUT" "files are restored from backup, but the backend did not come up" "the result is a warning"
+    assert_output_lacks "$OUT" "lacylights-go restored from backup" "no success line"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_mv_and_old_binary_fails() {
+    hook_stale_prev_and_failing_mv
+    OLD_START=fail
+}
+
+# All files were restored, so the DB stash is deleted even though the backend is
+# down (run_go_update checks that no temp dir is left).
+test_go_rollback_backend_down_keeps_return_code() {
+    new_case "test_go_rollback_backend_down_keeps_return_code"
+    GO_UPDATE_HOOK=hook_failing_mv_and_old_binary_fails
+    run_go_update real NEW-OK || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_output_has "$OUT" "lacylights did not come up after the rollback" "the stopped backend is reported"
+    assert_output_lacks "$OUT" "also failed" "the file rollback counts as done"
+}
+
+# check_backend_port <expected> <.env content as a printf format, or "-" for no file>
+check_backend_port() {
+    local expected="$1" content="$2" port
+    rm -f "$CASE_DIR/backend/.env"
+    # shellcheck disable=SC2059 # the format holds the escapes
+    [ "$content" = "-" ] || printf "$content" > "$CASE_DIR/backend/.env"
+    # As in the real script, set -e is on inside: a missing file must not end it.
+    # (After "$(...) ||" bash would ignore set -e, so switch it off out here.)
+    set +e
+    port=$(
+        set -e
+        # shellcheck disable=SC2030,SC2034
+        LACYLIGHTS_ROOT="$CASE_DIR"
+        get_backend_port 2>/dev/null
+    )
+    set -e
+    assert_eq "$expected" "$port" "port for .env '$content'"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_custom_port() {
+    echo "PORT=4100" > "$ROOT/backend/.env"
+}
+
+test_backend_health_uses_port_from_env() {
+    new_case "test_backend_health_uses_port_from_env"
+    mkdir -p "$CASE_DIR/backend"
+    check_backend_port 4000 "-"
+    check_backend_port 4000 'LOG_LEVEL=info\n'
+    check_backend_port 4100 'PORT=4100\n'
+    check_backend_port 4100 'PORT="4100"\r\n'
+    check_backend_port 4100 "export PORT='4100' # note\n"
+    check_backend_port 4100 'PORT=1\nPORT=4100\n'
+    check_backend_port 4000 '#PORT=4100\n'
+    check_backend_port 4000 'PORT=abc\n'
+    check_backend_port 4000 'MY_PORT=4100\n'
+    check_backend_port 4100 '  PORT = 4100 '
+    check_backend_port 4000 'PORT=\n'
+    check_backend_port 4000 'PORT=41 00\n'
+
+    new_case "test_backend_health_uses_port_from_env_update"
+    GO_UPDATE_HOOK=hook_custom_port
+    run_go_update real NEW-OK || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_events_in_order "health is asked on the configured port" \
+        "health http://127.0.0.1:4100/health"
+}
+
 rc=0
 test_roundtrip_preserves_all_db_files_and_backups
 test_roundtrip_keeps_modes_and_mtimes
@@ -551,6 +1510,38 @@ test_restore_fails_when_only_backups_rm_fails
 test_restore_fails_when_only_backups_copy_fails
 test_symlinked_repo_dir_is_followed
 test_sourcing_skips_main_and_executing_runs_it
+test_go_rollback_restores_old_binary_real_dir
+test_go_rollback_restores_old_binary_symlink
+test_go_update_success_keeps_prev
+test_go_update_flushes_prev_before_copy
+test_go_update_continues_when_flush_fails
+test_go_rollback_ignores_stale_prev
+test_go_update_replaces_stale_prev
+test_go_rollback_survives_bad_tarball
+test_go_rollback_survives_missing_tarball
+test_failed_rollback_says_stop_first
+test_go_rollback_warns_when_stop_fails
+test_go_rollback_after_partial_binary_copy
+test_go_update_aborts_when_stash_fails
+test_go_update_aborts_when_old_prev_cannot_be_removed
+test_go_rollback_reports_failed_binary_restore
+test_failed_binary_restore_prints_full_fix
+test_go_rollback_without_old_binary
+test_fe_rollback_unchanged
+test_go_rollback_on_late_crash
+test_go_rollback_on_restart_loop
+test_go_rollback_on_flapping_unit
+test_go_update_accepts_slow_but_stable_backend
+test_go_update_keeps_backend_after_early_restart
+test_go_rollback_on_late_restart
+test_go_rollback_on_slow_restart_loop
+test_go_rollback_without_process_id
+test_go_update_healthy_backend_is_ready_at_once
+test_go_update_accepts_backend_that_recovers
+test_go_rollback_reports_backend_still_down
+test_go_rollback_backend_down_is_not_a_success
+test_go_rollback_backend_down_keeps_return_code
+test_backend_health_uses_port_from_env
 
 [ "$FAILURES" -eq 0 ] || { echo "$FAILURES failure(s)" >&2; exit 1; }
 echo "all tests passed"
