@@ -485,13 +485,18 @@ sudo nano /etc/apticron/apticron.conf
 
 This applies to backend updates made with `update-repos.sh` (or the web interface), not to `deploy.sh`.
 
-- Before it replaces the backend, the update keeps the previous binary as `/opt/lacylights/backend/lacylights-server.prev`. Only one is kept: the binary from before the last such update. `deploy.sh` does not change this file.
+If the Pi has a read-only root filesystem, run `sudo mount -o remount,rw /` before any command in this section that changes a file. See [READ_ONLY_FILESYSTEM.md](READ_ONLY_FILESYSTEM.md).
+
+- Before it replaces the backend, the update keeps the previous binary as `/opt/lacylights/backend/lacylights-server.prev`. Only one is kept: the binary from before the last such update. `deploy.sh`, the setup scripts and `migrate-to-go.sh` do not change this file.
 - After it starts the new backend, it waits up to about two minutes (at most four, if the backend accepts connections but does not answer) for `http://127.0.0.1:<PORT>/health`. `<PORT>` is the `PORT` in `/opt/lacylights/backend/.env` (4000 if it is not set).
 - If the backend fails or keeps restarting, the old binary is put back and started.
 - A backend that runs but does not answer yet is kept, with a warning in `/opt/lacylights/logs/update.log`. It may still be migrating its database.
 - The rollback restores the program, not the database. To restore the database too, see [Rollback Database](#rollback-database).
+- The frontend is not rolled back. If you updated both, put the matching frontend back with `sudo /opt/lacylights/scripts/update-repos.sh update lacylights-fe vX.Y.Z`.
+- The web page can say that the update timed out while it is still running. Do not turn the Pi off. First look at the end of `/opt/lacylights/logs/update.log`.
+- After a failed update, the next one from the web page may not start. If nothing new appears in the log, run `sudo systemctl reset-failed lacylights-self-update` and try again.
 
-To go back by hand after a successful update (not if you have run `deploy.sh` since that update: the saved binary is then older than the one before the deploy). The newer release may already have changed (migrated) the database. If the old program does not work with it, also follow [Rollback Database](#rollback-database).
+To go back by hand after a successful update (not if `deploy.sh`, a setup script or `migrate-to-go.sh` has replaced the backend since that update: the saved binary is then older than the one before that change). The newer release may already have changed (migrated) the database. If the old program does not work with it, also follow [Rollback Database](#rollback-database).
 
 ```bash
 # Put the previous backend binary back
@@ -500,7 +505,7 @@ PREV=/opt/lacylights/backend/lacylights-server.prev
 if ! sudo systemctl stop lacylights; then
     echo "stop failed: nothing restored"
 elif sudo test -f "$PREV"; then
-    sudo mv "$PREV" /opt/lacylights/backend/lacylights-server
+    sudo mv "$PREV" /opt/lacylights/backend/lacylights-server || echo "mv failed: nothing restored"
     sudo chown lacylights:lacylights /opt/lacylights/backend/lacylights-server
 else
     echo "$PREV not found: nothing restored"
@@ -519,6 +524,51 @@ echo vX.Y.Z | sudo tee /opt/lacylights/backend/.lacylights-version
 ```
 
 Do not delete the file: the web interface then no longer lists the backend, and cannot update it.
+
+### If a Backend Update Was Interrupted
+
+If the Pi loses power or restarts during a backend update, no rollback runs. The same can happen if you started the update over SSH and the connection dropped. Each update saves whatever program it finds as `.prev`. So if you run the update again, a new program that does not work can replace the saved old one.
+
+**Before you run any update again** (also from the web page), make sure that none is still running, and keep copies of both programs:
+
+```bash
+# Keep copies that no update changes (safe to run more than once)
+ssh pi@lacylights.local
+BACKEND=/opt/lacylights/backend
+KEEP="$BACKEND/kept-$(date +%Y%m%d-%H%M%S)"
+if pgrep -af 'update-repos[.]sh'; then
+    echo "an update is still running: wait until it ends, nothing copied"
+else
+    sudo mkdir "$KEEP" &&
+        sudo cp -p "$BACKEND/lacylights-server" "$BACKEND/lacylights-server.prev" "$KEEP/"
+    sudo ls -l "$KEEP"
+    grep -E 'Updating lacylights-go to|Deploying binary to backend directory' /opt/lacylights/logs/update.log | tail -n 5
+fi
+```
+
+The last log line shows which of the two is the old program:
+
+- `Deploying binary to backend directory`: it is `lacylights-server.prev`.
+- `Updating lacylights-go to`: it is `lacylights-server`, because the update had not replaced it yet. The `.prev` is then from an earlier update: do not use it.
+
+A power cut can damage a file that was just written. Do not use a copy that is empty or much smaller than the other one.
+
+Now run the update again. If it works, delete the `kept-...` folder. If it fails and the backend does not run, put the old program back: use the commands in [Automatic Backend Rollback](#automatic-backend-rollback), but set `PREV` to your copy, for example `PREV=/opt/lacylights/backend/kept-20260101-120000/lacylights-server.prev`.
+
+**If the old program is already lost**, download it again. This needs an internet connection and a published release. If you installed the old program with `deploy.sh`, see [Rollback Application Code](#rollback-application-code) instead.
+
+```bash
+ssh pi@lacylights.local
+# Shows the last release that worked (the file only changes after a good update)
+cat /opt/lacylights/backend/.lacylights-version
+# Replace vA.B.C with the release that failed. Without this step, the update says
+# "already at" and does nothing.
+echo vA.B.C | sudo tee /opt/lacylights/backend/.lacylights-version
+# Replace vX.Y.Z with the release that worked
+sudo /opt/lacylights/scripts/update-repos.sh update lacylights-go vX.Y.Z
+```
+
+The newer release may already have changed (migrated) the database. If the old program does not work with it, also follow [Rollback Database](#rollback-database).
 
 ### Rollback Application Code
 

@@ -531,6 +531,13 @@ restore_repo_from_tarball() {
     return 0
 }
 
+# Print the first step of a restore by hand. A go rollback always starts the
+# backend again, even when part of it failed, and copying a database over one
+# that is open can corrupt it. Nothing for other repos.
+stop_first_hint() {
+    [ "$1" != "lacylights-go" ] || echo " (first run: sudo systemctl stop lacylights)"
+}
+
 # Function to restore from backup
 # Usage: restore_from_backup <backup_file> <repo_name> [prev_binary]
 # The service runs backend/lacylights-server, which the tarball never holds (in
@@ -560,7 +567,8 @@ restore_from_backup() {
     # Stop service before restoring
     case "$repo_name" in
         lacylights-go)
-            sudo systemctl stop lacylights || true
+            sudo systemctl stop lacylights ||
+                print_warning "Could not stop lacylights: the new backend may still be running. After this rollback, run: sudo systemctl restart lacylights"
             ;;
         lacylights-fe)
             if systemctl is-active --quiet lacylights-frontend; then
@@ -1077,7 +1085,7 @@ except Exception as e:
         else
             # Keep the stash: with the tarball unusable it may be the
             # only remaining copy of the config/DB files and backups/
-            print_error "Rollback from $backup_file also failed: $repo_dir may be missing; restore it by hand. The preserved config/DB files are in $temp_backup (copy them somewhere persistent before rebooting: /tmp may be cleared)"
+            print_error "Rollback from $backup_file also failed: $repo_dir may be missing; restore it by hand$(stop_first_hint "$repo_name"). The preserved config/DB files are in $temp_backup (copy them somewhere persistent before rebooting: /tmp may be cleared)"
             rm -rf "$temp_dir"
         fi
         return 1
@@ -1102,7 +1110,7 @@ except Exception as e:
             else
                 # Keep the stash: with the tarball unusable it may be the
                 # only remaining copy of the DB files and backups/
-                print_error "Rollback from $backup_file also failed: the lacylights service may be stopped and $repo_dir missing; restore it by hand. The preserved DB files and backups/ are in $temp_backup (copy them somewhere persistent before rebooting: /tmp may be cleared)"
+                print_error "Rollback from $backup_file also failed: $repo_dir may be missing; restore it by hand$(stop_first_hint "$repo_name"). The preserved DB files and backups/ are in $temp_backup (copy them somewhere persistent before rebooting: /tmp may be cleared)"
                 rm -rf "$temp_dir"
             fi
             return 1

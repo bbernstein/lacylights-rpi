@@ -968,6 +968,74 @@ test_go_rollback_survives_missing_tarball() {
     done
 }
 
+# The tarball is gone and one step of the update fails, so the rollback fails too.
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failed_db_restore_and_no_tarball() {
+    restore_backend_db_state() {
+        rm -f "$ROOT"/backups/*.tar.gz
+        return 1
+    }
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failed_extract_move_and_no_tarball() {
+    # shellcheck disable=SC2032
+    mv() {
+        case "$*" in
+            *"/extract $ROOT/repos/"*)
+                rm -f "$ROOT"/backups/*.tar.gz
+                return 1
+                ;;
+        esac
+        command mv "$@"
+    }
+}
+
+# The backend runs again after a failed rollback: it must be stopped before any
+# database file is copied back by hand.
+test_failed_rollback_says_stop_first() {
+    local hook
+    for hook in hook_failed_db_restore_and_no_tarball hook_failed_extract_move_and_no_tarball; do
+        new_case "test_failed_rollback_says_stop_first_$hook"
+        # Not run_go_update: the saved copy is kept in a temp dir on purpose
+        make_install real NEW-OK || continue
+        GO_UPDATE_HOOK="$hook"
+        run_rerooted update_repo lacylights-go v9.9.9
+        assert_eq 1 "$RC" "update_repo returns 1"
+        assert_unit_runs OLD "service runs the old binary"
+        assert_output_has "$OUT" \
+            "restore it by hand (first run: sudo systemctl stop lacylights). The preserved" \
+            "the message says to stop the service first"
+    done
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_rollback_stop_fails() {
+    eval "stub_$(declare -f systemctl)"
+    # shellcheck disable=SC2032
+    systemctl() {
+        # The first stop belongs to the update; the new binary is in place later
+        if [ "$*" = "stop lacylights" ] && [ "$(cat "$BACKEND_BIN")" = NEW-LOOP ]; then
+            return 1
+        fi
+        stub_systemctl "$@"
+    }
+}
+
+test_go_rollback_warns_when_stop_fails() {
+    new_case "test_go_rollback_warns_when_stop_fails"
+    GO_UPDATE_HOOK=hook_rollback_stop_fails
+    run_go_update real NEW-LOOP || return 0
+    assert_eq 1 "$RC" "update_repo returns 1"
+    assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+    assert_output_has "$OUT" "Could not stop lacylights" "the failed stop is reported"
+    assert_output_has "$OUT" "run: sudo systemctl restart lacylights" "the fix is printed"
+
+    new_case "test_go_rollback_warns_when_stop_fails_not"
+    run_go_update real NEW-LOOP || return 0
+    assert_output_lacks "$OUT" "Could not stop lacylights" "no warning when the stop works"
+}
+
 # shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
 hook_partial_binary_copy() {
     # shellcheck disable=SC2032
@@ -1319,6 +1387,8 @@ test_go_rollback_ignores_stale_prev
 test_go_update_replaces_stale_prev
 test_go_rollback_survives_bad_tarball
 test_go_rollback_survives_missing_tarball
+test_failed_rollback_says_stop_first
+test_go_rollback_warns_when_stop_fails
 test_go_rollback_after_partial_binary_copy
 test_go_update_aborts_when_stash_fails
 test_go_update_aborts_when_old_prev_cannot_be_removed
