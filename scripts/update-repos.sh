@@ -374,18 +374,21 @@ stash_backend_binary() {
 restore_backend_binary() {
     local prev="$1"
     local binary="$2"
+    # Printed as the last step by hand. Without reset-failed, systemd refuses to
+    # start a unit that hit its start limit.
+    local restart="sudo systemctl reset-failed lacylights && sudo systemctl restart lacylights"
 
     if ! mv -f "$prev" "$binary"; then
-        print_error "Failed to restore $binary; run: sudo mv $prev $binary && sudo systemctl restart lacylights"
+        print_error "Failed to restore $binary; run: sudo mv $prev $binary && $restart"
         return 1
     fi
     if ! chmod +x "$binary"; then
-        print_error "Restored $binary but could not make it executable; run: sudo chmod +x $binary && sudo systemctl restart lacylights"
+        print_error "Restored $binary but could not make it executable; run: sudo chmod +x $binary && $restart"
         return 1
     fi
     # Use full path for sudoers compatibility
     if ! sudo chown lacylights:lacylights "$binary"; then
-        print_error "Restored $binary but could not set its owner; run: sudo chown lacylights:lacylights $binary && sudo systemctl restart lacylights"
+        print_error "Restored $binary but could not set its owner; run: sudo chown lacylights:lacylights $binary && $restart"
         return 1
     fi
     return 0
@@ -544,6 +547,7 @@ restore_from_backup() {
     local repo_name="$2"
     local prev_binary="${3:-}"
     local failed=0
+    local backend_up=1
 
     print_status "Restoring $repo_name from backup..."
 
@@ -575,7 +579,10 @@ restore_from_backup() {
     case "$repo_name" in
         lacylights-go)
             start_backend
-            wait_for_backend_ready || print_error "lacylights did not come up after the rollback; check: sudo journalctl -u lacylights -n 50"
+            wait_for_backend_ready || {
+                print_error "lacylights did not come up after the rollback; check: sudo journalctl -u lacylights -n 50"
+                backend_up=0
+            }
             ;;
         lacylights-fe)
             if [ "$failed" -eq 0 ]; then
@@ -586,7 +593,11 @@ restore_from_backup() {
 
     [ "$failed" -eq 0 ] || return 1
 
-    print_success "$repo_name restored from backup"
+    if [ "$backend_up" -eq 1 ]; then
+        print_success "$repo_name restored from backup"
+    else
+        print_warning "The $repo_name files are restored from backup, but the backend did not come up"
+    fi
     return 0
 }
 

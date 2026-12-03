@@ -942,6 +942,32 @@ test_go_rollback_survives_bad_tarball() {
     assert_unit_runs OLD "service runs the old binary"
 }
 
+# The backup is there when the update starts and gone before the rollback.
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_backup_vanishes() {
+    # shellcheck disable=SC2032
+    cp() {
+        command cp "$@" || return 1
+        case "$*" in
+            *" $BACKEND_BIN") rm -f "$ROOT"/backups/*.tar.gz ;;
+        esac
+    }
+}
+
+test_go_rollback_survives_missing_tarball() {
+    local layout
+    for layout in real symlink; do
+        new_case "test_go_rollback_survives_missing_tarball_$layout"
+        GO_UPDATE_HOOK=hook_backup_vanishes
+        run_go_update "$layout" NEW-CRASH || continue
+        assert_eq 1 "$RC" "update_repo returns 1"
+        assert_output_has "$OUT" "Backup file not found" "the missing tarball is reported"
+        assert_output_lacks "$OUT" "restored from backup" "no success line"
+        assert_file_content "$BACKEND_BIN" OLD "old binary is back in backend/"
+        assert_unit_runs OLD "service runs the old binary"
+    done
+}
+
 # shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
 hook_partial_binary_copy() {
     # shellcheck disable=SC2032
@@ -1021,6 +1047,40 @@ test_go_rollback_reports_failed_binary_restore() {
     assert_output_has "$OUT" "sudo mv $BACKEND_BIN.prev $BACKEND_BIN" "the manual fix is printed"
     assert_file_content "$BACKEND_BIN.prev" OLD "saved binary is still there"
     assert_output_lacks "$OUT" "restored from backup" "no success line"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_chmod() {
+    # shellcheck disable=SC2032
+    chmod() { return 1; }
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_chown() {
+    # shellcheck disable=SC2032
+    chown() { return 1; }
+}
+
+# check_printed_fix <step> <hook> <command>: when <step> of the restore fails, the
+# printed commands are <command> (@BIN@ is the backend binary), then reset-failed,
+# then restart.
+check_printed_fix() {
+    local step="$1" hook="$2" command="$3"
+    new_case "test_failed_binary_restore_prints_full_fix_$step"
+    make_install real NEW-OK || return 0
+    printf OLD > "$BACKEND_BIN.prev"
+    GO_UPDATE_HOOK="$hook"
+    run_rerooted restore_backend_binary "$BACKEND_BIN.prev" "$BACKEND_BIN"
+    assert_eq 1 "$RC" "failed $step returns 1"
+    assert_output_has "$OUT" \
+        "run: ${command//@BIN@/$BACKEND_BIN} && sudo systemctl reset-failed lacylights && sudo systemctl restart lacylights" \
+        "failed $step: the printed fix resets the start limit before the restart"
+}
+
+test_failed_binary_restore_prints_full_fix() {
+    check_printed_fix mv hook_failing_binary_restore "sudo mv @BIN@.prev @BIN@"
+    check_printed_fix chmod hook_failing_chmod "sudo chmod +x @BIN@"
+    check_printed_fix chown hook_failing_chown "sudo chown lacylights:lacylights @BIN@"
 }
 
 # shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
@@ -1158,6 +1218,15 @@ test_go_rollback_reports_backend_still_down() {
     assert_output_has "$OUT" "lacylights did not come up after the rollback" "the stopped backend is reported"
 }
 
+# The files are back but the backend is down: a warning, not a success line.
+test_go_rollback_backend_down_is_not_a_success() {
+    new_case "test_go_rollback_backend_down_is_not_a_success"
+    GO_UPDATE_HOOK=hook_old_binary_fails
+    run_go_update real NEW-CRASH || return 0
+    assert_output_has "$OUT" "files are restored from backup, but the backend did not come up" "the result is a warning"
+    assert_output_lacks "$OUT" "lacylights-go restored from backup" "no success line"
+}
+
 # shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
 hook_failing_mv_and_old_binary_fails() {
     hook_stale_prev_and_failing_mv
@@ -1249,10 +1318,12 @@ test_go_update_success_keeps_prev
 test_go_rollback_ignores_stale_prev
 test_go_update_replaces_stale_prev
 test_go_rollback_survives_bad_tarball
+test_go_rollback_survives_missing_tarball
 test_go_rollback_after_partial_binary_copy
 test_go_update_aborts_when_stash_fails
 test_go_update_aborts_when_old_prev_cannot_be_removed
 test_go_rollback_reports_failed_binary_restore
+test_failed_binary_restore_prints_full_fix
 test_go_rollback_without_old_binary
 test_fe_rollback_unchanged
 test_go_rollback_on_late_crash
@@ -1261,6 +1332,7 @@ test_go_rollback_on_flapping_unit
 test_go_update_accepts_slow_but_stable_backend
 test_go_update_accepts_backend_that_recovers
 test_go_rollback_reports_backend_still_down
+test_go_rollback_backend_down_is_not_a_success
 test_go_rollback_backend_down_keeps_return_code
 test_backend_health_uses_port_from_env
 

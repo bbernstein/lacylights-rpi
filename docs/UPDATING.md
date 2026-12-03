@@ -485,13 +485,13 @@ sudo nano /etc/apticron/apticron.conf
 
 This applies to backend updates made with `update-repos.sh` (or the web interface), not to `deploy.sh`.
 
-- Before it replaces the backend, the update keeps the previous binary as `/opt/lacylights/backend/lacylights-server.prev`.
-- After it starts the new backend, it waits about two minutes (at most four, if the backend accepts connections but does not answer) for `http://127.0.0.1:<PORT>/health`. `<PORT>` is the `PORT` in `/opt/lacylights/backend/.env` (4000 if it is not set).
+- Before it replaces the backend, the update keeps the previous binary as `/opt/lacylights/backend/lacylights-server.prev`. Only one is kept: the binary from before the last such update. `deploy.sh` does not change this file.
+- After it starts the new backend, it waits up to about two minutes (at most four, if the backend accepts connections but does not answer) for `http://127.0.0.1:<PORT>/health`. `<PORT>` is the `PORT` in `/opt/lacylights/backend/.env` (4000 if it is not set).
 - If the backend fails or keeps restarting, the old binary is put back and started.
 - A backend that runs but does not answer yet is kept, with a warning in `/opt/lacylights/logs/update.log`. It may still be migrating its database.
 - The rollback restores the program, not the database. To restore the database too, see [Rollback Database](#rollback-database).
 
-To go back by hand after a successful update:
+To go back by hand after a successful update (not if you have run `deploy.sh` since that update: the saved binary is then older than the one before the deploy). The newer release may already have changed (migrated) the database. If the old program does not work with it, also follow [Rollback Database](#rollback-database).
 
 ```bash
 # Put the previous backend binary back
@@ -511,7 +511,14 @@ sudo systemctl start lacylights
 if systemctl is-enabled --quiet lacylights-gpio 2>/dev/null; then sudo systemctl start lacylights-gpio; fi
 ```
 
-After a manual rollback, the version shown by `update-repos.sh versions` still names the newer release, because `.lacylights-version` is not changed. An update to that same release would then do nothing ("already at"). To install it again later, first run `sudo rm /opt/lacylights/backend/.lacylights-version`.
+These steps do not change `.lacylights-version`, so it still names the newer release, and an update to that same release would do nothing ("already at"). Write the version that you put back into the file:
+
+```bash
+# Replace vX.Y.Z with the release that you put back
+echo vX.Y.Z | sudo tee /opt/lacylights/backend/.lacylights-version
+```
+
+Do not delete the file: the web interface then no longer lists the backend, and cannot update it.
 
 ### Rollback Application Code
 
