@@ -554,7 +554,11 @@ The line of `.lacylights-version` shows when the last accepted update finished (
 
 A power cut can damage a file that was just written. Do not use a copy that is empty or much smaller than the other one.
 
-Now run the update again. If it works, delete the `kept-...` folder. If it fails and the backend does not run, put the old program back: use the commands in [Automatic Backend Rollback](#automatic-backend-rollback), but set `PREV` to your copy, for example `PREV=/opt/lacylights/backend/kept-20260101-120000/lacylights-server.prev`.
+Now run the update again.
+
+- If the update works and the web page works again, delete the `kept-...` folder. Keep it as long as the backend does not answer: an update that ends with the warning "is running but did not answer" also counts as updated.
+- If the update says "lacylights-go directory not found", it was interrupted while it replaced that folder. Run `sudo mkdir -p /opt/lacylights/repos/lacylights-go` and try again. What was in the folder is in a `lacylights-go_backup_...` file in `/opt/lacylights/backups`, from the time of the interrupted update.
+- If the backend does not run, or still does not answer after a database migration had time to finish, put the old program back: use the commands in [Automatic Backend Rollback](#automatic-backend-rollback), but set `PREV` to your copy, for example `PREV=/opt/lacylights/backend/kept-20260101-120000/lacylights-server.prev`.
 
 **If the old program is already lost**, download it again. This needs an internet connection and a published release. If you installed the old program with `deploy.sh`, see [Rollback Application Code](#rollback-application-code) instead.
 
@@ -571,7 +575,7 @@ sudo /opt/lacylights/scripts/update-repos.sh update lacylights-go vX.Y.Z
 
 An update is also accepted, with a warning in `update.log`, if the backend ran but never answered. If that happened with the release you wrote down, use an older release.
 
-If the last command fails (for example, no internet), write the release that you wrote down back into the file. If you do not, the web page shows the failed release as installed.
+If the last command says "lacylights-go directory not found", create the folder as described above and run it again. If it fails for another reason (for example, no internet), write the release that you wrote down back into the file. If you do not, the web page shows the failed release as installed.
 
 The newer release may already have changed (migrated) the database. If the old program does not work with it, also follow [Rollback Database](#rollback-database).
 
