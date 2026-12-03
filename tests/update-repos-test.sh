@@ -630,6 +630,9 @@ install_stubs() {
     sleep() { echo "sleep $*" >> "$EVENTS"; }
     # shellcheck disable=SC2032
     chown() { echo "chown $*" >> "$EVENTS"; }
+    # Logs what the file held at that moment
+    # shellcheck disable=SC2032
+    sync() { echo "sync $* $(cat "$1" 2>/dev/null || true)" >> "$EVENTS"; }
     get_current_platform() { echo "linux:arm64"; }
     curl() {
         local out="" url="" args="$*"
@@ -890,6 +893,43 @@ test_go_update_success_keeps_prev() {
         assert_file_content "$ROOT/backend/.lacylights-version" v9.9.9 "version file is updated"
         assert_unit_runs NEW-OK "service runs the new binary"
     done
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_log_binary_copy() {
+    # shellcheck disable=SC2032
+    cp() {
+        case "$*" in
+            *" $BACKEND_BIN") echo "copy to $BACKEND_BIN" >> "$EVENTS" ;;
+        esac
+        command cp "$@"
+    }
+}
+
+# A power cut after the new binary is copied must not lose the saved one.
+test_go_update_flushes_prev_before_copy() {
+    new_case "test_go_update_flushes_prev_before_copy"
+    GO_UPDATE_HOOK=hook_log_binary_copy
+    run_go_update real NEW-OK || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_events_in_order "the whole saved binary is flushed, then the new one is copied" \
+        "sync $BACKEND_BIN.prev OLD" \
+        "copy to $BACKEND_BIN"
+}
+
+# shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
+hook_failing_sync() {
+    # shellcheck disable=SC2032
+    sync() { return 1; }
+}
+
+test_go_update_continues_when_flush_fails() {
+    new_case "test_go_update_continues_when_flush_fails"
+    GO_UPDATE_HOOK=hook_failing_sync
+    run_go_update real NEW-OK || return 0
+    assert_eq 0 "$RC" "update_repo returns 0"
+    assert_file_content "$BACKEND_BIN" NEW-OK "new binary is in backend/"
+    assert_file_content "$BACKEND_BIN.prev" OLD "old binary is kept as .prev"
 }
 
 # shellcheck disable=SC2317,SC2329 # run through GO_UPDATE_HOOK
@@ -1473,6 +1513,8 @@ test_sourcing_skips_main_and_executing_runs_it
 test_go_rollback_restores_old_binary_real_dir
 test_go_rollback_restores_old_binary_symlink
 test_go_update_success_keeps_prev
+test_go_update_flushes_prev_before_copy
+test_go_update_continues_when_flush_fails
 test_go_rollback_ignores_stale_prev
 test_go_update_replaces_stale_prev
 test_go_rollback_survives_bad_tarball

@@ -359,6 +359,8 @@ list_available_versions() {
 # Anything already at <prev> is removed first, so the copy never goes through
 # an old symlink. cp -p keeps owner, mode and mtime. On failure nothing partial
 # is left at <prev>; returns 1.
+# The copy is flushed to disk (best effort) before the new binary is written: a
+# power cut must not leave the new binary on disk and an empty <prev>.
 stash_backend_binary() {
     local binary="$1"
     local prev="$2"
@@ -368,6 +370,7 @@ stash_backend_binary() {
         print_error "Failed to save $binary as $prev"
         return 1
     fi
+    sync "$prev" 2>/dev/null || true
     return 0
 }
 
