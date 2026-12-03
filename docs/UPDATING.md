@@ -487,6 +487,22 @@ This applies to backend updates made with `update-repos.sh` (or the web interfac
 
 If the Pi has a read-only root filesystem, run `sudo mount -o remount,rw /` before any command in this section that changes a file. See [READ_ONLY_FILESYSTEM.md](READ_ONLY_FILESYSTEM.md).
 
+The Pi needs the `update-repos.sh` that has this rollback. Updates, including those from the web page, never replace that script. To check:
+
+```bash
+ssh pi@lacylights.local "sudo grep -q BACKEND_PREV_SUFFIX /opt/lacylights/scripts/update-repos.sh && echo ok"
+```
+
+If this does not print `ok`, copy the new script to the Pi (not while an update is running):
+
+```bash
+# On your development machine, in lacylights-rpi
+scp scripts/update-repos.sh pi@lacylights.local:
+ssh pi@lacylights.local "sudo install -o lacylights -g lacylights -m 755 update-repos.sh /opt/lacylights/scripts/update-repos.sh"
+```
+
+How it works:
+
 - Before it replaces the backend, the update keeps the previous binary as `/opt/lacylights/backend/lacylights-server.prev`. Only one is kept: the binary from before the last such update. `deploy.sh`, the setup scripts and `migrate-to-go.sh` do not change this file.
 - After it starts the new backend, it waits up to about two minutes (at most four, if the backend accepts connections but does not answer) for `http://127.0.0.1:<PORT>/health`. `<PORT>` is the `PORT` in `/opt/lacylights/backend/.env` (4000 if it is not set).
 - If `/health` answers, the update is done at once. If systemd reports the backend as `failed`, the old binary is put back and started at once.
@@ -550,7 +566,7 @@ else
 fi
 ```
 
-The line of `.lacylights-version` shows when the last accepted update finished (it wrote that file). The old program is the copy dated at most 5 minutes before that time. If no copy fits, or both do, do not guess: download the old program instead (see below). Do not use the messages in `update.log` to decide: a later try can hide the interrupted one.
+The line of `.lacylights-version` shows when the last accepted update finished (it wrote that file). The old program is the copy dated at most 5 minutes before that time. Do not guess: download the old program instead (see below) if no copy fits, if both fit, or if you wrote `.lacylights-version` by hand since that update (its date is then wrong). Do not use the messages in `update.log` to decide: a later try can hide the interrupted one.
 
 A power cut can damage a file that was just written. Do not use a copy that is empty or much smaller than the other one.
 
@@ -574,6 +590,8 @@ sudo /opt/lacylights/scripts/update-repos.sh update lacylights-go vX.Y.Z
 ```
 
 An update is also accepted, with a warning in `update.log`, if the backend ran but never answered. If that happened with the release you wrote down, use an older release.
+
+If the file shows `unknown` or does not exist, choose a release from the list that `/opt/lacylights/scripts/update-repos.sh available lacylights-go` prints.
 
 If the last command says "lacylights-go directory not found", create the folder as described above and run it again. If it fails for another reason (for example, no internet), write the release that you wrote down back into the file. If you do not, the web page shows the failed release as installed.
 
