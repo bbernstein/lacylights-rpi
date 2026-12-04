@@ -40,3 +40,6 @@ jobs:
 
       - name: Run update-repos tests
         run: tests/update-repos-test.sh
+
+      - name: Run update wrapper tests
+        run: tests/update-repos-wrapper-test.sh

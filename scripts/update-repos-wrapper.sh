@@ -160,7 +160,7 @@ if [ ! -f "$UPDATE_SCRIPT" ]; then
     exit 1
 fi
 
-print_status "Running update script: $UPDATE_SCRIPT $@"
+print_status "Running update script: $UPDATE_SCRIPT $*"
 "$UPDATE_SCRIPT" "$@"
 
 # Success message
