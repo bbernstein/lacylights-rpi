@@ -23,6 +23,10 @@
 #             1 = ShellCheck found errors (ShellCheck's own exit code),
 #             2 = usage error, ShellCheck missing, not a git checkout,
 #                 git ls-files failed, or no shell files found.
+# Once ShellCheck runs, the runner exits with ShellCheck's own code, so 2 to 4
+# can also come from ShellCheck itself (for example 2 when it cannot read a
+# file). The runner's own errors print a "shellcheck-all:" message;
+# ShellCheck's do not. Any code other than 0 is a failure either way.
 
 set -euo pipefail
 

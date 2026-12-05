@@ -239,6 +239,31 @@ track "$repo" a.sh link.sh
 run_runner "$repo"
 check "tracked symlinks are skipped" 0 "checking 1 files"
 
+# With no ROOT, the runner checks the repo that holds it (the folder above
+# tests/), which is how CI and the pre-push step call it. Run it from another
+# folder so the current folder cannot hide a wrong default.
+repo="$TMP_ROOT/default-root"
+make_repo "$repo"
+write_file "$repo" "top.sh" "$CLEAN_BASH"
+write_file "$repo" "scripts/b.sh" "$CLEAN_BASH"
+mkdir -p "$repo/tests"
+cp "$RUNNER" "$repo/tests/shellcheck-all.sh"
+track "$repo" top.sh scripts/b.sh tests/shellcheck-all.sh
+name="no ROOT checks the repo that holds the runner"
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+(cd "$TMP_ROOT" && "$repo/tests/shellcheck-all.sh" --list) >"$OUT_FILE" 2>&1 || STATUS=$?
+expected_list="scripts/b.sh
+tests/shellcheck-all.sh
+top.sh"
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ "$(cat "$OUT_FILE")" != "$expected_list" ]; then
+    fail "$name (got: $(cat "$OUT_FILE"))"
+else
+    pass "$name"
+fi
+
 # --- Loud failures instead of a silent pass ----------------------------------
 
 run_runner --bogus "$MIXED"
