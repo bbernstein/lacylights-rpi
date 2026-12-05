@@ -6,9 +6,11 @@
 # Each case builds a small throwaway git repo under one temp dir, stages a few
 # fixture files (no commit is made, so no git identity is needed) and runs the
 # runner against it. The cases check which files are picked (.sh names and
-# sh/bash/dash/ksh shebangs, including "env -S"; tracked files only, never
-# symlinks), that error-level findings fail, that warning-only findings pass,
-# that paths with spaces work, and that the runner exits 2 instead of passing
+# sh/bash/dash/ksh shebangs, including env options and "busybox sh", but not a
+# shell name that is only an argument; tracked files only, never symlinks),
+# that error-level findings fail, that warning-only findings pass, that paths
+# with spaces work, that "--" and a set GIT_DIR are handled, and that the
+# runner exits 2 instead of passing
 # when ShellCheck is missing, when the folder is not a git checkout, when git
 # cannot list the files, when it finds no shell files, or when it gets bad
 # arguments.
@@ -259,6 +261,79 @@ top.sh"
 if [ "$STATUS" -ne 0 ]; then
     fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
 elif [ "$(cat "$OUT_FILE")" != "$expected_list" ]; then
+    fail "$name (got: $(cat "$OUT_FILE"))"
+else
+    pass "$name"
+fi
+
+# Shebangs where env gets options that take a value, or NAME=value settings,
+# and busybox sh, are picked. A shell name that is only an argument to some
+# other program is not.
+repo="$TMP_ROOT/shebang-forms"
+make_repo "$repo"
+write_file "$repo" "tools/busybox-tool" "#!/bin/busybox sh
+echo ok
+"
+write_file "$repo" "tools/env-u-tool" "#!/usr/bin/env -u NAME bash
+echo ok
+"
+write_file "$repo" "tools/env-var-tool" "#!/usr/bin/env -S LANG=C bash -e
+echo ok
+"
+write_file "$repo" "tools/py-arg-tool" "#!/usr/bin/python3 /opt/tool/sh
+print('ok')
+"
+write_file "$repo" "tools/env-py-arg-tool" "#!/usr/bin/env python3 sh
+print('ok')
+"
+write_file "$repo" "tools/env-u-py-tool" "#!/usr/bin/env -u bash python3
+print('ok')
+"
+track "$repo" tools/busybox-tool tools/env-u-tool tools/env-var-tool \
+    tools/py-arg-tool tools/env-py-arg-tool tools/env-u-py-tool
+name="list picks env-option and busybox shebangs, not shell names used as arguments"
+run_runner --list "$repo"
+expected_list="tools/busybox-tool
+tools/env-u-tool
+tools/env-var-tool"
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ "$(cat "$OUT_FILE")" != "$expected_list" ]; then
+    fail "$name (got: $(cat "$OUT_FILE"))"
+else
+    pass "$name"
+fi
+
+# "--" ends the options, so a ROOT whose name starts with "-" works.
+repo="$TMP_ROOT/-dash-root"
+make_repo "$repo"
+write_file "$repo" "a.sh" "$CLEAN_BASH"
+track "$repo" a.sh
+name="-- lets ROOT start with a dash"
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+(cd "$TMP_ROOT" && "$RUNNER" --list -- -dash-root) >"$OUT_FILE" 2>&1 || STATUS=$?
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ "$(cat "$OUT_FILE")" != "a.sh" ]; then
+    fail "$name (got: $(cat "$OUT_FILE"))"
+else
+    pass "$name"
+fi
+
+# A GIT_DIR left over from a git hook must not make the runner list another
+# repo's files instead of ROOT's.
+repo="$TMP_ROOT/git-dir-set"
+make_repo "$repo"
+write_file "$repo" "only.sh" "$CLEAN_BASH"
+track "$repo" only.sh
+name="a set GIT_DIR does not change which repo is listed"
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+GIT_DIR="$MIXED/.git" "$RUNNER" --list "$repo" >"$OUT_FILE" 2>&1 || STATUS=$?
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ "$(cat "$OUT_FILE")" != "only.sh" ]; then
     fail "$name (got: $(cat "$OUT_FILE"))"
 else
     pass "$name"

@@ -4,8 +4,8 @@
 #
 # A file is checked when git tracks it, it is a regular file (not a symlink),
 # and either its name ends in .sh or its first line is a sh, bash, dash or ksh
-# shebang (for example "#!/bin/bash", "#!/bin/sh", "#!/usr/bin/env bash" or
-# "#!/usr/bin/env -S bash -e").
+# shebang (for example "#!/bin/bash", "#!/bin/sh", "#!/usr/bin/env bash",
+# "#!/usr/bin/env -S bash -e" or "#!/bin/busybox sh").
 # Picking files by shebang means a new script in a new folder, or one with no
 # .sh name (like the NetworkManager dispatcher script), is checked without
 # anyone editing CI. Untracked files are never checked.
@@ -15,8 +15,9 @@
 # list the files, or when no shell files are found. It works with bash 3.2
 # (macOS /bin/bash) and newer.
 #
-# Usage: tests/shellcheck-all.sh [--list] [ROOT]
+# Usage: tests/shellcheck-all.sh [--list] [--] [ROOT]
 #   --list  print the chosen files (paths relative to ROOT), one per line
+#   --      end of options (use it when ROOT starts with "-")
 #   ROOT    folder to check (default: the repo that holds this script)
 #
 # Exit codes: 0 = no error-level findings (or --list worked),
@@ -39,22 +40,29 @@ die() {
 LIST_ONLY=false
 ROOT=""
 ROOT_GIVEN=false
+OPTIONS_DONE=false
 for arg in "$@"; do
-    case "$arg" in
-        --list)
-            LIST_ONLY=true
-            ;;
-        -*)
-            die "unknown option: $arg (usage: shellcheck-all.sh [--list] [ROOT])"
-            ;;
-        *)
-            if [ "$ROOT_GIVEN" = true ]; then
-                die "too many arguments (usage: shellcheck-all.sh [--list] [ROOT])"
-            fi
-            ROOT="$arg"
-            ROOT_GIVEN=true
-            ;;
-    esac
+    # "--" ends the options, so a ROOT that starts with "-" can follow it.
+    if [ "$OPTIONS_DONE" = false ]; then
+        case "$arg" in
+            --)
+                OPTIONS_DONE=true
+                continue
+                ;;
+            --list)
+                LIST_ONLY=true
+                continue
+                ;;
+            -*)
+                die "unknown option: $arg (usage: shellcheck-all.sh [--list] [--] [ROOT])"
+                ;;
+        esac
+    fi
+    if [ "$ROOT_GIVEN" = true ]; then
+        die "too many arguments (usage: shellcheck-all.sh [--list] [--] [ROOT])"
+    fi
+    ROOT="$arg"
+    ROOT_GIVEN=true
 done
 
 # Check for ShellCheck before running any other external command, so a
@@ -67,6 +75,10 @@ if [ "$ROOT_GIVEN" = false ]; then
     ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fi
 
+# Make "git -C ROOT" look at ROOT only. A git hook sets these variables for
+# the repo that runs it, and git would then list that repo's files instead.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
 # rev-parse prints "false" (with exit 0) inside a .git directory, so require
 # both success and the text "true".
 inside_work_tree=$(git -C "$ROOT" rev-parse --is-inside-work-tree 2>/dev/null || true)
@@ -74,9 +86,18 @@ if [ "$inside_work_tree" != "true" ]; then
     die "not a git checkout: $ROOT"
 fi
 
-# The shell name must come right after a "/" or after "env" plus any env
-# options (such as "-S"), so "#!/usr/bin/env -S bash -e" counts too.
-SHELL_SHEBANG='^#!.*(/|env[[:space:]]+(-[^[:space:]]*[[:space:]]+)*)(ba|da|k)?sh([[:space:]]|$)'
+# Pick a file by its shebang only when the program it runs is a shell:
+#  - the program itself is sh, bash, dash or ksh ("#!/bin/bash -e"), or
+#  - the program is env or busybox, and the shell comes after it. Before the
+#    shell, env may get options ("-i", "-S", "-u NAME", "-C DIR", "-P PATH",
+#    "--unset NAME", "--split-string" and a few others) and NAME=value
+#    settings, as in "#!/usr/bin/env -S bash -e" or "#!/bin/busybox sh".
+# Only the program and the words env reads count, so a shell name that is
+# just an argument ("#!/usr/bin/python3 /opt/tool/sh") does not count.
+# zsh and csh are left out on purpose: ShellCheck cannot check them.
+SHELL_NAME='([^[:space:]]*/)?(ba|da|k)?sh'
+ENV_ARG='[[:space:]]+((-[uCP]|--(unset|chdir))[[:space:]]+[^[:space:]]+|-[uCP][^[:space:]]+|-[^uCP[:space:]-][^[:space:]]*|--(ignore-environment|null|debug|split-string)?|[^[:space:]]*=[^[:space:]]*)'
+SHELL_SHEBANG="^#![[:space:]]*([^[:space:]]*/)?((ba|da|k)?sh|(env($ENV_ARG)*|busybox)[[:space:]]+$SHELL_NAME)([[:space:]]|\$)"
 
 # Save the git file list to a temp file first, so a failing git is caught
 # right here. (Reading from "< <(git ...)" and then checking 'wait "$!"'
