@@ -93,14 +93,23 @@ fi
 #    "--unset NAME", "--split-string" and a few others) and NAME=value
 #    settings, as in "#!/usr/bin/env -S bash -e" or "#!/bin/busybox sh".
 # Only the program and the words env reads count, so a shell name that is
-# just an argument ("#!/usr/bin/python3 /opt/tool/sh") does not count.
+# just an argument ("#!/usr/bin/python3 /opt/tool/sh") does not count. The
+# shell's path may not hold "=", so a NAME=value setting whose value is a
+# shell path ("#!/usr/bin/env -S SHELL=/bin/bash python3") is not read as
+# the shell either.
 # zsh and csh are left out on purpose: ShellCheck cannot check them.
+# Being picked does not mean ShellCheck 0.11.0 can pass the shebang. Without
+# -S, Linux hands everything after env to env as one word, so a shebang like
+# "#!/usr/bin/env -u NAME bash" does not run and ShellCheck reports SC2096.
+# With -S, ShellCheck does not understand the options that take a value
+# ("-S -u NAME bash", "-S -C DIR bash") and reports SC1008; add a
+# "# shellcheck shell=bash" line under such a shebang.
 # Rare env forms are not handled, and the pattern is not meant to grow to
 # cover them: "-a NAME" / "--argv0" (NAME is read as the program), options
 # glued to the shell ("-Sbash", "--split-string=bash"), short options grouped
 # with one that takes a value ("-iu NAME"), and the signal options. Give a new
 # script a .sh name or a plain shebang like "#!/usr/bin/env bash".
-SHELL_NAME='([^[:space:]]*/)?(ba|da|k)?sh'
+SHELL_NAME='([^[:space:]=]*/)?(ba|da|k)?sh'
 ENV_ARG='[[:space:]]+((-[uCP]|--(unset|chdir))[[:space:]]+[^[:space:]]+|-[uCP][^[:space:]]+|-[^uCP[:space:]-][^[:space:]]*|--(ignore-environment|null|debug|split-string)?|[^[:space:]]*=[^[:space:]]*)'
 SHELL_SHEBANG="^#![[:space:]]*([^[:space:]]*/)?((ba|da|k)?sh|(env($ENV_ARG)*|busybox)[[:space:]]+$SHELL_NAME)([[:space:]]|\$)"
 

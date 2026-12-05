@@ -7,7 +7,8 @@
 # fixture files (no commit is made, so no git identity is needed) and runs the
 # runner against it. The cases check which files are picked (.sh names and
 # sh/bash/dash/ksh shebangs, including env options and "busybox sh", but not a
-# shell name that is only an argument; tracked files only, never symlinks;
+# shell name that is only an argument or the value of an env NAME=value
+# setting; tracked files only, never symlinks;
 # a file in a merge conflict only once), that error-level findings fail, that
 # warning-only findings pass, that paths with spaces work, and that "--" (in
 # --list and in a real check) and a set GIT_DIR are handled. They also check
@@ -299,6 +300,30 @@ tools/env-var-tool"
 if [ "$STATUS" -ne 0 ]; then
     fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
 elif [ "$(cat "$OUT_FILE")" != "$expected_list" ]; then
+    fail "$name (got: $(cat "$OUT_FILE"))"
+else
+    pass "$name"
+fi
+
+# A NAME=value setting whose value is a shell path is not the shell env runs.
+# The program after it decides: python3 is not picked, bash is.
+repo="$TMP_ROOT/env-settings"
+make_repo "$repo"
+write_file "$repo" "tools/env-setting-bash" "#!/usr/bin/env -S SHELL=/bin/sh bash
+echo ok
+"
+write_file "$repo" "tools/env-shell-var-py" "#!/usr/bin/env -S SHELL=/bin/bash python3
+print('ok')
+"
+write_file "$repo" "tools/env-path-var-py" "#!/usr/bin/env PATH=/x/sh python3
+print('ok')
+"
+track "$repo" tools/env-setting-bash tools/env-shell-var-py tools/env-path-var-py
+name="a shell path inside an env NAME=value setting does not count"
+run_runner --list "$repo"
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ "$(cat "$OUT_FILE")" != "tools/env-setting-bash" ]; then
     fail "$name (got: $(cat "$OUT_FILE"))"
 else
     pass "$name"
