@@ -15,7 +15,8 @@
 # They also check that the runner exits 2 instead of passing when ShellCheck
 # or git is missing, when the folder is not a git checkout (showing git's own
 # reason), when git cannot list the files, when it finds no shell files, or
-# when it gets bad arguments. A ROOT named just "-" is checked in that folder.
+# when it gets bad arguments. A ROOT named just "-" is checked in that folder,
+# and a relative TMPDIR leaves no temp file behind.
 #
 # Needs shellcheck and git on PATH. No network, no sudo.
 #
@@ -48,10 +49,12 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 # The fixture repos have no .shellcheckrc, so ShellCheck would fall back to
 # the user's own ~/.shellcheckrc (or $XDG_CONFIG_HOME/shellcheckrc). A
 # personal rc that turns off a check these cases need would make them fail,
-# so point HOME and XDG_CONFIG_HOME at an empty folder.
+# so point HOME and XDG_CONFIG_HOME at an empty folder. ShellCheck also reads
+# extra options from SHELLCHECK_OPTS (for example "-e SC2145"), so clear it.
 mkdir "$TMP_ROOT/home"
 export HOME="$TMP_ROOT/home"
 export XDG_CONFIG_HOME="$TMP_ROOT/home/.config"
+unset SHELLCHECK_OPTS
 
 # Git must never treat a folder under TMP_ROOT as part of an outer repo, even
 # if TMPDIR itself lives inside one.
@@ -484,6 +487,27 @@ STATUS=0
 LC_ALL=C "$RUNNER" "$repo" >"$OUT_FILE" 2>&1 || STATUS=$?
 check "not a git checkout shows git's own reason" 2 "not a git repository" \
     "shellcheck-all: not a git checkout"
+
+# With a relative TMPDIR, the runner's temp list file is made relative to the
+# starting folder, and the check later moves into ROOT. The file must still be
+# deleted.
+repo="$TMP_ROOT/relative-tmpdir"
+make_repo "$repo"
+write_file "$repo" "a.sh" "$CLEAN_BASH"
+track "$repo" a.sh
+mkdir -p "$TMP_ROOT/start/tmp"
+name="a relative TMPDIR leaves no temp file behind"
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+(cd "$TMP_ROOT/start" && TMPDIR=tmp "$RUNNER" "$repo") >"$OUT_FILE" 2>&1 || STATUS=$?
+left=$(ls -A "$TMP_ROOT/start/tmp")
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ -n "$left" ]; then
+    fail "$name (left behind: $left)"
+else
+    pass "$name"
+fi
 
 # With ShellCheck on PATH but no git, the runner must say git is missing.
 repo="$TMP_ROOT/no-git"

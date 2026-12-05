@@ -164,6 +164,12 @@ while IFS= read -r -d '' path; do
     fi
 done < "$LIST_FILE"
 
+# The list has been read, so delete it now and drop the trap. The trap would
+# otherwise run after the "cd" below, and with a relative TMPDIR it would look
+# for the file in the wrong folder and leave it behind.
+rm -f "$LIST_FILE"
+trap - EXIT
+
 if [ "${#FILES[@]}" -eq 0 ]; then
     die "no shell files found under $ROOT"
 fi
