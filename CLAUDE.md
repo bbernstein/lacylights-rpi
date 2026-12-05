@@ -157,12 +157,16 @@ sudo journalctl -u lacylights -f   # Follow logs
 - Test network routing (DMX on eth0, internet on wlan0)
 - Verify service auto-starts on reboot
 - Test one-command installer from clean state
+- Before pushing, run `tests/shellcheck-all.sh` (ShellCheck at `-S error` on every tracked shell script; CI pins v0.11.0) and the test scripts in `tests/`
 
 ## CI/CD
 
 | Workflow | File | Purpose |
 |----------|------|---------|
+| Test | `test.yml` | PR and main checks: `release-index` (release index tests), `update-script` (update-repos and wrapper tests), `shellcheck` (pinned ShellCheck v0.11.0 at `-S error` on every shell script, picked by `.sh` name or shebang) |
 | Release | `release.yml` | Create release, upload to dist.lacylights.com |
+
+Raising the `shellcheck` job to `-S warning` is planned as a separate change.
 
 ### Release Process
 1. Create GitHub release with version tag
