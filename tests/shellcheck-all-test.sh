@@ -15,12 +15,18 @@
 # They also check that the runner exits 2 instead of passing when ShellCheck
 # or git is missing, when the folder is not a git checkout (showing git's own
 # reason), when git cannot list the files, when it finds no shell files, or
-# when it gets bad arguments. A ROOT named just "-" is checked in that folder,
-# and a relative TMPDIR leaves no temp file behind.
+# when it gets bad arguments or cannot make its temp file. A ROOT named just
+# "-" is checked in that folder, a relative TMPDIR leaves no temp file behind,
+# a tracked file deleted from the work tree is skipped, and --list works
+# without ShellCheck.
+#
+# Every case starts the runner with the same bash that runs this file ($BASH),
+# so on a Mac "/bin/bash tests/shellcheck-all-test.sh" also checks that the
+# runner works with bash 3.2.
 #
 # Needs shellcheck and git on PATH. No network, no sudo.
 #
-# Usage: tests/shellcheck-all-test.sh
+# Usage: tests/shellcheck-all-test.sh   (or: /bin/bash tests/shellcheck-all-test.sh)
 
 set -euo pipefail
 
@@ -99,12 +105,12 @@ track() {
     git -C "$repo" add -f -- "$@"
 }
 
-# run_runner <args...>: run the runner with <args>.
+# run_runner <args...>: run the runner with <args>, under this file's bash.
 # Sets: OUT_FILE (stdout and stderr together), STATUS (exit code).
 run_runner() {
     OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
     STATUS=0
-    "$RUNNER" "$@" >"$OUT_FILE" 2>&1 || STATUS=$?
+    "$BASH" "$RUNNER" "$@" >"$OUT_FILE" 2>&1 || STATUS=$?
 }
 
 # check <name> <expected exit code> [text that must appear in the output...]
@@ -271,7 +277,7 @@ track "$repo" top.sh scripts/b.sh tests/shellcheck-all.sh
 name="no ROOT checks the repo that holds the runner"
 OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
 STATUS=0
-(cd "$TMP_ROOT" && "$repo/tests/shellcheck-all.sh" --list) >"$OUT_FILE" 2>&1 || STATUS=$?
+(cd "$TMP_ROOT" && "$BASH" "$repo/tests/shellcheck-all.sh" --list) >"$OUT_FILE" 2>&1 || STATUS=$?
 expected_list="scripts/b.sh
 tests/shellcheck-all.sh
 top.sh"
@@ -290,7 +296,7 @@ mkdir -p "$TMP_ROOT/cdpath-decoy/tests"
 name="a set CDPATH does not change the default ROOT"
 OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
 STATUS=0
-(cd "$repo" && CDPATH="$TMP_ROOT/cdpath-decoy" tests/shellcheck-all.sh --list) >"$OUT_FILE" 2>&1 || STATUS=$?
+(cd "$repo" && CDPATH="$TMP_ROOT/cdpath-decoy" "$BASH" tests/shellcheck-all.sh --list) >"$OUT_FILE" 2>&1 || STATUS=$?
 if [ "$STATUS" -ne 0 ]; then
     fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
 elif [ "$(cat "$OUT_FILE")" != "$expected_list" ]; then
@@ -369,7 +375,7 @@ track "$repo" a.sh
 name="-- lets ROOT start with a dash"
 OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
 STATUS=0
-(cd "$TMP_ROOT" && "$RUNNER" --list -- -dash-root) >"$OUT_FILE" 2>&1 || STATUS=$?
+(cd "$TMP_ROOT" && "$BASH" "$RUNNER" --list -- -dash-root) >"$OUT_FILE" 2>&1 || STATUS=$?
 if [ "$STATUS" -ne 0 ]; then
     fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
 elif [ "$(cat "$OUT_FILE")" != "a.sh" ]; then
@@ -382,7 +388,7 @@ fi
 name="-- lets a real check run in a ROOT that starts with a dash"
 OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
 STATUS=0
-(cd "$TMP_ROOT" && "$RUNNER" -- -dash-root) >"$OUT_FILE" 2>&1 || STATUS=$?
+(cd "$TMP_ROOT" && "$BASH" "$RUNNER" -- -dash-root) >"$OUT_FILE" 2>&1 || STATUS=$?
 check "$name" 0 "checking 1 files"
 
 # A ROOT named just "-" must be checked in that folder. cd reads a lone "-"
@@ -397,7 +403,7 @@ write_file "$TMP_ROOT/lone-dash-decoy" "a.sh" "$SC2145_BASH"
 name="a ROOT named - is checked in that folder, not in \$OLDPWD"
 OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
 STATUS=0
-(cd "$TMP_ROOT/lone-dash-decoy" && cd "$TMP_ROOT/lone-dash" && "$RUNNER" -- -) \
+(cd "$TMP_ROOT/lone-dash-decoy" && cd "$TMP_ROOT/lone-dash" && "$BASH" "$RUNNER" -- -) \
     >"$OUT_FILE" 2>&1 || STATUS=$?
 check "$name" 0 "checking 1 files"
 
@@ -410,7 +416,7 @@ track "$repo" only.sh
 name="a set GIT_DIR does not change which repo is listed"
 OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
 STATUS=0
-GIT_DIR="$MIXED/.git" "$RUNNER" --list "$repo" >"$OUT_FILE" 2>&1 || STATUS=$?
+GIT_DIR="$MIXED/.git" "$BASH" "$RUNNER" --list "$repo" >"$OUT_FILE" 2>&1 || STATUS=$?
 if [ "$STATUS" -ne 0 ]; then
     fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
 elif [ "$(cat "$OUT_FILE")" != "only.sh" ]; then
@@ -440,6 +446,49 @@ fi
 run_runner "$repo"
 check "a file in a merge conflict is checked once" 0 "checking 1 files"
 
+# A file git still tracks but that was deleted from the work tree (not yet
+# staged as deleted) is skipped, so ShellCheck is never handed a missing path.
+repo="$TMP_ROOT/deleted"
+make_repo "$repo"
+write_file "$repo" "a.sh" "$CLEAN_BASH"
+write_file "$repo" "gone.sh" "$CLEAN_BASH"
+track "$repo" a.sh gone.sh
+rm "$repo/gone.sh"
+name="a tracked file deleted from the work tree is skipped"
+run_runner --list "$repo"
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ "$(cat "$OUT_FILE")" != "a.sh" ]; then
+    fail "$name (got: $(cat "$OUT_FILE"))"
+else
+    pass "$name"
+fi
+run_runner "$repo"
+check "a tracked file deleted from the work tree is not checked" 0 "checking 1 files"
+
+# --list only picks files, so it must work without ShellCheck. PATH holds
+# only the commands the runner needs for that: git, mktemp and rm.
+mkdir -p "$TMP_ROOT/list-only-bin"
+for cmd in git mktemp rm; do
+    ln -s "$(command -v "$cmd")" "$TMP_ROOT/list-only-bin/$cmd"
+done
+name="--list works without ShellCheck on PATH"
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+PATH="$TMP_ROOT/list-only-bin" "$BASH" "$RUNNER" --list "$MIXED" >"$OUT_FILE" 2>&1 || STATUS=$?
+expected_list="a.sh
+hooks/99-noext
+sub/b.sh
+tools/env-tool
+tools/posix-tool"
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ "$(cat "$OUT_FILE")" != "$expected_list" ]; then
+    fail "$name (got: $(cat "$OUT_FILE"))"
+else
+    pass "$name"
+fi
+
 # --- Loud failures instead of a silent pass ----------------------------------
 
 run_runner --bogus "$MIXED"
@@ -452,8 +501,15 @@ check "more than one ROOT fails" 2 "too many arguments"
 # empty-ROOT check stops the run with this message.
 OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
 STATUS=0
-(cd "$MIXED" && "$RUNNER" --list "") >"$OUT_FILE" 2>&1 || STATUS=$?
+(cd "$MIXED" && "$BASH" "$RUNNER" --list "") >"$OUT_FILE" 2>&1 || STATUS=$?
 check "an empty ROOT fails" 2 "ROOT is empty"
+
+# If the runner cannot make its temp file (here TMPDIR is a folder that does
+# not exist), it must stop with its own message and exit 2.
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+TMPDIR="$TMP_ROOT/no-such-tmp" "$BASH" "$RUNNER" "$MIXED" >"$OUT_FILE" 2>&1 || STATUS=$?
+check "a temp file that cannot be made fails loudly" 2 "could not create a temp file"
 
 # A stub git that runs the real git (REAL_GIT) for every command except
 # "ls-files", which fails.
@@ -470,7 +526,7 @@ chmod +x "$TMP_ROOT/failing-git-bin/git"
 OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
 STATUS=0
 REAL_GIT="$REAL_GIT" PATH="$TMP_ROOT/failing-git-bin:$PATH" \
-    "$RUNNER" "$MIXED" >"$OUT_FILE" 2>&1 || STATUS=$?
+    "$BASH" "$RUNNER" "$MIXED" >"$OUT_FILE" 2>&1 || STATUS=$?
 check "git ls-files failure fails loudly" 2 "git ls-files failed"
 
 repo="$TMP_ROOT/no-shell"
@@ -491,7 +547,7 @@ check "not a git checkout fails" 2 "not a git checkout"
 # English.
 OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
 STATUS=0
-LC_ALL=C "$RUNNER" "$repo" >"$OUT_FILE" 2>&1 || STATUS=$?
+LC_ALL=C "$BASH" "$RUNNER" "$repo" >"$OUT_FILE" 2>&1 || STATUS=$?
 check "not a git checkout shows git's own reason" 2 "not a git repository" \
     "shellcheck-all: not a git checkout"
 
@@ -506,7 +562,7 @@ mkdir -p "$TMP_ROOT/start/tmp"
 name="a relative TMPDIR leaves no temp file behind"
 OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
 STATUS=0
-(cd "$TMP_ROOT/start" && TMPDIR=tmp "$RUNNER" "$repo") >"$OUT_FILE" 2>&1 || STATUS=$?
+(cd "$TMP_ROOT/start" && TMPDIR=tmp "$BASH" "$RUNNER" "$repo") >"$OUT_FILE" 2>&1 || STATUS=$?
 left=$(ls -A "$TMP_ROOT/start/tmp")
 if [ "$STATUS" -ne 0 ]; then
     fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
