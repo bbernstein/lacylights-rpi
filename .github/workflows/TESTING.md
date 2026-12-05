@@ -696,7 +696,7 @@ echo "v0.1.7b999" | sed -E 's/.*b([0-9]+)$/\1/' # Should output: 999
 ### Future Enhancements
 
 1. **Automated E2E Tests:** Consider adding workflow tests using act or GitHub Actions testing tools
-2. ✅ **Shellcheck Integration:** Done - the `shellcheck` job in `test.yml` runs `tests/shellcheck-all.sh` (pinned ShellCheck, `-S error`); raising it to `-S warning` is a planned follow-up (issue #82)
+2. ✅ **Shellcheck Integration:** Done - the `shellcheck` job in `test.yml` runs `tests/shellcheck-all.sh` (pinned ShellCheck, `-S error`); raising it to `-S warning` is a planned follow-up ([issue #82](https://github.com/bbernstein/lacylights-rpi/issues/82))
 3. **Pre-commit Hooks:** Add git pre-commit hooks for local validation
 4. **Release Notes Template:** Add template for structured release notes
 5. **Beta Deprecation Policy:** Document when/how betas are cleaned up

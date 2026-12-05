@@ -166,7 +166,7 @@ sudo journalctl -u lacylights -f   # Follow logs
 | Test | `test.yml` | PR and main checks: `release-index` (release index tests), `update-script` (update-repos and wrapper tests), `shellcheck` (pinned ShellCheck v0.11.0 at `-S error` on every shell script, picked by `.sh` name or shebang) |
 | Release | `release.yml` | Create release, upload to dist.lacylights.com |
 
-Raising the `shellcheck` job to `-S warning` is planned as a separate change (tracked in issue #82).
+Raising the `shellcheck` job to `-S warning` is planned as a separate change (tracked in [issue #82](https://github.com/bbernstein/lacylights-rpi/issues/82)).
 The runner picks files by a `.sh` name or a plain shebang (`#!/bin/bash`, `#!/usr/bin/env bash`, `#!/usr/bin/env -S bash -e`). Rare `env` forms (such as `-a NAME` or `-Sbash`) are not handled, and shebangs for other shells ShellCheck knows (`ash`, `ksh93`, `bats`) are not picked, so give new scripts a `.sh` name or a plain shebang. A picked file must still pass ShellCheck: after `-S`, `env` options that take a value (`-u NAME`, `-C DIR`) need a `# shellcheck shell=bash` line under the shebang.
 
 ### Release Process
