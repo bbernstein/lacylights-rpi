@@ -12,9 +12,9 @@
 # anyone editing CI. Untracked files are never checked.
 #
 # The runner fails loudly instead of passing by checking nothing: it exits 2
-# when ShellCheck is missing, when ROOT is not a git checkout, when git cannot
-# list the files, or when no shell files are found. It works with bash 3.2
-# (macOS /bin/bash) and newer.
+# when ShellCheck or git is missing, when ROOT is not a git checkout, when git
+# cannot list the files, or when no shell files are found. It works with
+# bash 3.2 (macOS /bin/bash) and newer.
 #
 # Usage: tests/shellcheck-all.sh [--list] [--] [ROOT]
 #   --list  print the chosen files (paths relative to ROOT), one per line
@@ -23,8 +23,8 @@
 #
 # Exit codes: 0 = no error-level findings (or --list worked),
 #             1 = ShellCheck found errors (ShellCheck's own exit code),
-#             2 = usage error, ShellCheck missing, not a git checkout,
-#                 git ls-files failed, or no shell files found.
+#             2 = usage error, ShellCheck or git missing, not a git
+#                 checkout, git ls-files failed, or no shell files found.
 # Once ShellCheck runs, the runner exits with ShellCheck's own code, so 2 to 4
 # can also come from ShellCheck itself (for example 2 when it cannot read a
 # file). The runner's own errors print a "shellcheck-all:" message;
@@ -70,10 +70,20 @@ for arg in "$@"; do
     ROOT_GIVEN=true
 done
 
+# Even after "--", cd reads a lone "-" as "go back to $OLDPWD", while
+# "git -C -" uses the folder named "-". Write that ROOT as "./-" so git and
+# cd use the same folder.
+if [ "$ROOT_GIVEN" = true ] && [ "$ROOT" = "-" ]; then
+    ROOT="./-"
+fi
+
 # Check for ShellCheck before running any other external command, so a
 # missing ShellCheck is reported clearly even when PATH is empty.
 if [ "$LIST_ONLY" = false ] && ! command -v shellcheck >/dev/null 2>&1; then
     die "shellcheck not found on PATH"
+fi
+if ! command -v git >/dev/null 2>&1; then
+    die "git not found on PATH"
 fi
 
 if [ "$ROOT_GIVEN" = false ]; then
@@ -85,8 +95,10 @@ fi
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 # rev-parse prints "false" (with exit 0) inside a .git directory, so require
-# both success and the text "true".
-inside_work_tree=$(git -C "$ROOT" rev-parse --is-inside-work-tree 2>/dev/null || true)
+# both success and the text "true". Git's own error (for example "not a git
+# repository" or "dubious ownership") is left on stderr, so the real reason
+# shows above the runner's message.
+inside_work_tree=$(git -C "$ROOT" rev-parse --is-inside-work-tree || true)
 if [ "$inside_work_tree" != "true" ]; then
     die "not a git checkout: $ROOT"
 fi

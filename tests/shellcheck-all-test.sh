@@ -13,8 +13,9 @@
 # warning-only findings pass, that paths with spaces work, and that "--" (in
 # --list and in a real check), a set GIT_DIR and a set CDPATH are handled.
 # They also check that the runner exits 2 instead of passing when ShellCheck
-# is missing, when the folder is not a git checkout, when git cannot list the
-# files, when it finds no shell files, or when it gets bad arguments.
+# or git is missing, when the folder is not a git checkout (showing git's own
+# reason), when git cannot list the files, when it finds no shell files, or
+# when it gets bad arguments. A ROOT named just "-" is checked in that folder.
 #
 # Needs shellcheck and git on PATH. No network, no sudo.
 #
@@ -381,6 +382,22 @@ STATUS=0
 (cd "$TMP_ROOT" && "$RUNNER" -- -dash-root) >"$OUT_FILE" 2>&1 || STATUS=$?
 check "$name" 0 "checking 1 files"
 
+# A ROOT named just "-" must be checked in that folder. cd reads a lone "-"
+# as $OLDPWD, so OLDPWD points at a decoy folder whose a.sh has an error.
+# If the runner listed "./-" but checked the decoy, it would exit 1.
+mkdir -p "$TMP_ROOT/lone-dash"
+repo="$TMP_ROOT/lone-dash/-"
+make_repo "$repo"
+write_file "$repo" "a.sh" "$CLEAN_BASH"
+track "$repo" a.sh
+write_file "$TMP_ROOT/lone-dash-decoy" "a.sh" "$SC2145_BASH"
+name="a ROOT named - is checked in that folder, not in \$OLDPWD"
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+(cd "$TMP_ROOT/lone-dash-decoy" && cd "$TMP_ROOT/lone-dash" && "$RUNNER" -- -) \
+    >"$OUT_FILE" 2>&1 || STATUS=$?
+check "$name" 0 "checking 1 files"
+
 # A GIT_DIR left over from a git hook must not make the runner list another
 # repo's files instead of ROOT's.
 repo="$TMP_ROOT/git-dir-set"
@@ -459,6 +476,26 @@ mkdir -p "$repo"
 write_file "$repo" "a.sh" "$CLEAN_BASH"
 run_runner "$repo"
 check "not a git checkout fails" 2 "not a git checkout"
+
+# Git's own reason is shown, not hidden. LC_ALL=C keeps git's message in
+# English.
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+LC_ALL=C "$RUNNER" "$repo" >"$OUT_FILE" 2>&1 || STATUS=$?
+check "not a git checkout shows git's own reason" 2 "not a git repository" \
+    "shellcheck-all: not a git checkout"
+
+# With ShellCheck on PATH but no git, the runner must say git is missing.
+repo="$TMP_ROOT/no-git"
+make_repo "$repo"
+write_file "$repo" "a.sh" "$CLEAN_BASH"
+track "$repo" a.sh
+mkdir -p "$TMP_ROOT/shellcheck-only-bin"
+ln -s "$(command -v shellcheck)" "$TMP_ROOT/shellcheck-only-bin/shellcheck"
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+PATH="$TMP_ROOT/shellcheck-only-bin" "$BASH" "$RUNNER" "$repo" >"$OUT_FILE" 2>&1 || STATUS=$?
+check "git missing fails loudly" 2 "git not found"
 
 repo="$TMP_ROOT/no-shellcheck"
 make_repo "$repo"
