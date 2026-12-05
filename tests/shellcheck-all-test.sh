@@ -448,6 +448,13 @@ check "unknown option fails" 2 "unknown option: --bogus"
 run_runner "$MIXED" "$MIXED"
 check "more than one ROOT fails" 2 "too many arguments"
 
+# Run from inside a git repo: there "git -C ''" lists that repo, so only the
+# empty-ROOT check stops the run with this message.
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+(cd "$MIXED" && "$RUNNER" --list "") >"$OUT_FILE" 2>&1 || STATUS=$?
+check "an empty ROOT fails" 2 "ROOT is empty"
+
 # A stub git that runs the real git (REAL_GIT) for every command except
 # "ls-files", which fails.
 REAL_GIT=$(command -v git)

@@ -70,6 +70,12 @@ for arg in "$@"; do
     ROOT_GIVEN=true
 done
 
+# An empty ROOT (for example from an unset variable) would make "git -C"
+# list the current folder while every path is joined as "/path", so stop.
+if [ "$ROOT_GIVEN" = true ] && [ -z "$ROOT" ]; then
+    die "ROOT is empty (usage: shellcheck-all.sh [--list] [--] [ROOT])"
+fi
+
 # Even after "--", cd reads a lone "-" as "go back to $OLDPWD", while
 # "git -C -" uses the folder named "-". Write that ROOT as "./-" so git and
 # cd use the same folder.
