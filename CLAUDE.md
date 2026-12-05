@@ -167,6 +167,7 @@ sudo journalctl -u lacylights -f   # Follow logs
 | Release | `release.yml` | Create release, upload to dist.lacylights.com |
 
 Raising the `shellcheck` job to `-S warning` is planned as a separate change.
+The runner picks files by a `.sh` name or a plain shebang (`#!/bin/bash`, `#!/usr/bin/env bash`, `#!/usr/bin/env -S bash -e`). Rare `env` forms (such as `-a NAME` or `-Sbash`) are not handled, so give new scripts a `.sh` name or a plain shebang.
 
 ### Release Process
 1. Create GitHub release with version tag

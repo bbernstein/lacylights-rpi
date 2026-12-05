@@ -95,6 +95,11 @@ fi
 # Only the program and the words env reads count, so a shell name that is
 # just an argument ("#!/usr/bin/python3 /opt/tool/sh") does not count.
 # zsh and csh are left out on purpose: ShellCheck cannot check them.
+# Rare env forms are not handled, and the pattern is not meant to grow to
+# cover them: "-a NAME" / "--argv0" (NAME is read as the program), options
+# glued to the shell ("-Sbash", "--split-string=bash"), short options grouped
+# with one that takes a value ("-iu NAME"), and the signal options. Give a new
+# script a .sh name or a plain shebang like "#!/usr/bin/env bash".
 SHELL_NAME='([^[:space:]]*/)?(ba|da|k)?sh'
 ENV_ARG='[[:space:]]+((-[uCP]|--(unset|chdir))[[:space:]]+[^[:space:]]+|-[uCP][^[:space:]]+|-[^uCP[:space:]-][^[:space:]]*|--(ignore-environment|null|debug|split-string)?|[^[:space:]]*=[^[:space:]]*)'
 SHELL_SHEBANG="^#![[:space:]]*([^[:space:]]*/)?((ba|da|k)?sh|(env($ENV_ARG)*|busybox)[[:space:]]+$SHELL_NAME)([[:space:]]|\$)"
@@ -140,7 +145,8 @@ while IFS= read -r line; do
 done < <(shellcheck --version)
 
 echo "shellcheck-all: checking ${#FILES[@]} files with ShellCheck $version at -S error"
-cd "$ROOT"
+# "--" so a ROOT that starts with "-" is not read as a cd option.
+cd -- "$ROOT"
 status=0
 shellcheck -S error -- "${FILES[@]}" || status=$?
 exit "$status"

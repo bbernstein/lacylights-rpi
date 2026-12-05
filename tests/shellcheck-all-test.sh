@@ -9,7 +9,8 @@
 # sh/bash/dash/ksh shebangs, including env options and "busybox sh", but not a
 # shell name that is only an argument; tracked files only, never symlinks),
 # that error-level findings fail, that warning-only findings pass, that paths
-# with spaces work, that "--" and a set GIT_DIR are handled, and that the
+# with spaces work, that "--" (in --list and in a real check) and a set
+# GIT_DIR are handled, and that the
 # runner exits 2 instead of passing
 # when ShellCheck is missing, when the folder is not a git checkout, when git
 # cannot list the files, when it finds no shell files, or when it gets bad
@@ -320,6 +321,13 @@ elif [ "$(cat "$OUT_FILE")" != "a.sh" ]; then
 else
     pass "$name"
 fi
+
+# The same ROOT in a real check (no --list): the runner must still cd into it.
+name="-- lets a real check run in a ROOT that starts with a dash"
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+(cd "$TMP_ROOT" && "$RUNNER" -- -dash-root) >"$OUT_FILE" 2>&1 || STATUS=$?
+check "$name" 0 "checking 1 files"
 
 # A GIT_DIR left over from a git hook must not make the runner list another
 # repo's files instead of ROOT's.
