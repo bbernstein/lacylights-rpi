@@ -15,10 +15,10 @@
 # They also check that the runner exits 2 instead of passing when ShellCheck
 # or git is missing, when the folder is not a git checkout (showing git's own
 # reason), when git cannot list the files, when it finds no shell files, or
-# when it gets bad arguments or cannot make its temp file. A ROOT named just
-# "-" is checked in that folder, a relative TMPDIR leaves no temp file behind,
-# a tracked file deleted from the work tree is skipped, and --list works
-# without ShellCheck.
+# when it gets bad arguments, cannot make its temp file or cannot read a
+# file without a .sh name. A ROOT named just "-" is checked in that folder, a
+# relative TMPDIR leaves no temp file behind, a tracked file deleted from the
+# work tree is skipped, and --list works without ShellCheck.
 #
 # Every case starts the runner with the same bash that runs this file ($BASH),
 # so on a Mac "/bin/bash tests/shellcheck-all-test.sh" also checks that the
@@ -490,6 +490,23 @@ else
 fi
 
 # --- Loud failures instead of a silent pass ----------------------------------
+
+# A tracked file without a .sh name that cannot be read might be a shell
+# script, so the runner must stop instead of skipping it. Root can read any
+# file, so this case is skipped when run as root.
+repo="$TMP_ROOT/unreadable"
+make_repo "$repo"
+write_file "$repo" "a.sh" "$CLEAN_BASH"
+write_file "$repo" "hook" "$SC2145_BASH"
+track "$repo" a.sh hook
+chmod 000 "$repo/hook"
+if [ -r "$repo/hook" ]; then
+    pass "an unreadable file without a .sh name fails loudly (skipped: running as root)"
+else
+    run_runner "$repo"
+    check "an unreadable file without a .sh name fails loudly" 2 "cannot read hook"
+fi
+chmod 644 "$repo/hook"
 
 run_runner --bogus "$MIXED"
 check "unknown option fails" 2 "unknown option: --bogus"

@@ -12,9 +12,11 @@
 # anyone editing CI. Untracked files are never checked.
 #
 # The runner fails loudly instead of passing by checking nothing: it exits 2
-# when ShellCheck or git is missing, when ROOT is not a git checkout, when git
-# cannot list the files, or when no shell files are found. It works with
-# bash 3.2 (macOS /bin/bash) and newer.
+# when ShellCheck or git is missing, when ROOT is not a git checkout, when it
+# cannot make its temp file, when git cannot list the files, when a tracked
+# file without a .sh name cannot be read (so its shebang cannot be checked),
+# or when no shell files are found. It works with bash 3.2 (macOS /bin/bash)
+# and newer.
 #
 # Usage: tests/shellcheck-all.sh [--list] [--] [ROOT]
 #   --list  print the chosen files (paths relative to ROOT), one per line
@@ -24,7 +26,9 @@
 # Exit codes: 0 = no error-level findings (or --list worked),
 #             1 = ShellCheck found errors (ShellCheck's own exit code),
 #             2 = usage error, ShellCheck or git missing, not a git
-#                 checkout, git ls-files failed, or no shell files found.
+#                 checkout, temp file could not be made, git ls-files
+#                 failed, a file without a .sh name could not be read, or
+#                 no shell files found.
 # Once ShellCheck runs, the runner exits with ShellCheck's own code, so 2 to 4
 # can also come from ShellCheck itself (for example 2 when it cannot read a
 # file). The runner's own errors print a "shellcheck-all:" message;
@@ -162,6 +166,12 @@ while IFS= read -r -d '' path; do
     if [[ $path == *.sh ]]; then
         FILES+=("$path")
         continue
+    fi
+    # A file that cannot be read might be a shell script, so stop instead of
+    # skipping it. (A .sh file is handed to ShellCheck above, which reports
+    # it.)
+    if [ ! -r "$full" ]; then
+        die "cannot read $path, so cannot tell if it is a shell script"
     fi
     first_line=""
     IFS= read -r first_line < "$full" || true
