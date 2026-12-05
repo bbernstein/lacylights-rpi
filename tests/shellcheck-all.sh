@@ -3,15 +3,17 @@
 # Run ShellCheck at error level over every shell script in the repo.
 #
 # A file is checked when git tracks it, it is a regular file (not a symlink),
-# and either its name ends in .sh or its first line is a sh or bash shebang
-# (for example "#!/bin/bash", "#!/bin/sh" or "#!/usr/bin/env bash").
+# and either its name ends in .sh or its first line is a sh, bash, dash or ksh
+# shebang (for example "#!/bin/bash", "#!/bin/sh", "#!/usr/bin/env bash" or
+# "#!/usr/bin/env -S bash -e").
 # Picking files by shebang means a new script in a new folder, or one with no
 # .sh name (like the NetworkManager dispatcher script), is checked without
 # anyone editing CI. Untracked files are never checked.
 #
 # The runner fails loudly instead of passing by checking nothing: it exits 2
-# when ShellCheck is missing, when ROOT is not a git checkout, or when no shell
-# files are found.
+# when ShellCheck is missing, when ROOT is not a git checkout, when git cannot
+# list the files, or when no shell files are found. It works with bash 3.2
+# (macOS /bin/bash) and newer.
 #
 # Usage: tests/shellcheck-all.sh [--list] [ROOT]
 #   --list  print the chosen files (paths relative to ROOT), one per line
@@ -20,7 +22,7 @@
 # Exit codes: 0 = no error-level findings (or --list worked),
 #             1 = ShellCheck found errors (ShellCheck's own exit code),
 #             2 = usage error, ShellCheck missing, not a git checkout,
-#                 or no shell files found.
+#                 git ls-files failed, or no shell files found.
 
 set -euo pipefail
 
@@ -68,7 +70,16 @@ if [ "$inside_work_tree" != "true" ]; then
     die "not a git checkout: $ROOT"
 fi
 
-SHELL_SHEBANG='^#!.*(/|env[[:space:]]+)(ba)?sh([[:space:]]|$)'
+# The shell name must come right after a "/" or after "env" plus any env
+# options (such as "-S"), so "#!/usr/bin/env -S bash -e" counts too.
+SHELL_SHEBANG='^#!.*(/|env[[:space:]]+(-[^[:space:]]*[[:space:]]+)*)(ba|da|k)?sh([[:space:]]|$)'
+
+# Save the git file list to a temp file first, so a failing git is caught
+# right here. (Reading from "< <(git ...)" and then checking 'wait "$!"'
+# needs bash 4.4 or newer, and macOS /bin/bash is 3.2.)
+LIST_FILE=$(mktemp "${TMPDIR:-/tmp}/shellcheck-all.XXXXXX") || die "could not create a temp file"
+trap 'rm -f "$LIST_FILE"' EXIT
+git -C "$ROOT" ls-files -z > "$LIST_FILE" || die "git ls-files failed in $ROOT"
 
 FILES=()
 while IFS= read -r -d '' path; do
@@ -85,10 +96,7 @@ while IFS= read -r -d '' path; do
     if [[ $first_line =~ $SHELL_SHEBANG ]]; then
         FILES+=("$path")
     fi
-done < <(git -C "$ROOT" ls-files -z)
-if ! wait "$!"; then
-    die "git ls-files failed in $ROOT"
-fi
+done < "$LIST_FILE"
 
 if [ "${#FILES[@]}" -eq 0 ]; then
     die "no shell files found under $ROOT"

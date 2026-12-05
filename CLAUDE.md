@@ -157,7 +157,7 @@ sudo journalctl -u lacylights -f   # Follow logs
 - Test network routing (DMX on eth0, internet on wlan0)
 - Verify service auto-starts on reboot
 - Test one-command installer from clean state
-- Before pushing, run `tests/shellcheck-all.sh` (ShellCheck at `-S error` on every tracked shell script; CI pins v0.11.0) and the test scripts in `tests/`
+- Before pushing, run `tests/shellcheck-all.sh` (ShellCheck at `-S error` on every tracked shell script; the CI `shellcheck` job pins v0.11.0, while the older `release-index` and `update-script` steps still use the runner's own ShellCheck) and the test scripts in `tests/`
 
 ## CI/CD
 

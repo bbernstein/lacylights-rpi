@@ -45,6 +45,9 @@ run_wrapper() {
 } > "$ARGS_FILE"
 exit 0
 EOF
+    # Both stubs fail. The wrapper treats a log folder it cannot create as a
+    # warning and keeps going, so the update script still runs. If the wrapper
+    # ever makes that failure fatal, these stubs must change too.
     printf '#!/bin/sh\nexit 1\n' > "$TMP_ROOT/bin/sudo"
     printf '#!/bin/sh\nexit 1\n' > "$TMP_ROOT/bin/mkdir"
     chmod +x "$TMP_ROOT/scripts/update-repos.sh" "$TMP_ROOT/bin/sudo" "$TMP_ROOT/bin/mkdir"

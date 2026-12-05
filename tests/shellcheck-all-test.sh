@@ -6,10 +6,12 @@
 # Each case builds a small throwaway git repo under one temp dir, stages a few
 # fixture files (no commit is made, so no git identity is needed) and runs the
 # runner against it. The cases check which files are picked (.sh names and
-# sh/bash shebangs, tracked files only), that error-level findings fail, that
-# warning-only findings pass, that paths with spaces work, and that the runner
-# exits 2 instead of passing when ShellCheck is missing, when the folder is not
-# a git checkout, or when it finds no shell files.
+# sh/bash/dash/ksh shebangs, including "env -S"; tracked files only, never
+# symlinks), that error-level findings fail, that warning-only findings pass,
+# that paths with spaces work, and that the runner exits 2 instead of passing
+# when ShellCheck is missing, when the folder is not a git checkout, when git
+# cannot list the files, when it finds no shell files, or when it gets bad
+# arguments.
 #
 # Needs shellcheck and git on PATH. No network, no sudo.
 #
@@ -27,7 +29,12 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 FAILURES=0
 # Resolve symlinks (macOS temp dirs live behind /var -> /private/var) so the
 # ceiling below matches the paths git sees.
-TMP_ROOT=$(cd "$(mktemp -d)" && pwd -P)
+# mktemp runs on its own line so that, if it fails, set -e stops the script
+# here. (Inside "$(cd "$(mktemp -d)" && pwd -P)" a failed mktemp would leave
+# TMP_ROOT set to the current folder on older bash, and the trap would then
+# delete it.)
+TMP_ROOT=$(mktemp -d)
+TMP_ROOT=$(cd "$TMP_ROOT" && pwd -P)
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 # Git must never treat a folder under TMP_ROOT as part of an outer repo, even
@@ -188,7 +195,76 @@ track "$repo" "dir with space/c.sh"
 run_runner "$repo"
 check "paths with spaces are checked" 1 "dir with space/c.sh"
 
+repo="$TMP_ROOT/env-s"
+make_repo "$repo"
+write_file "$repo" "a.sh" "$CLEAN_BASH"
+write_file "$repo" "hooks/env-s-noext" "#!/usr/bin/env -S bash -e
+echo \"args: \$@\"
+"
+track "$repo" a.sh hooks/env-s-noext
+run_runner "$repo"
+check "error in an env -S shebang file fails" 1 "hooks/env-s-noext" "SC2145"
+
+repo="$TMP_ROOT/other-shells"
+make_repo "$repo"
+write_file "$repo" "tools/dash-tool" "#!/bin/dash
+echo \"ok\"
+"
+write_file "$repo" "tools/ksh-tool" "#!/usr/bin/env ksh
+echo \"ok\"
+"
+write_file "$repo" "tools/csh-tool" "#!/bin/csh
+echo ok
+"
+track "$repo" tools/dash-tool tools/ksh-tool tools/csh-tool
+name="list selects dash and ksh shebang files"
+run_runner --list "$repo"
+expected_list="tools/dash-tool
+tools/ksh-tool"
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ "$(cat "$OUT_FILE")" != "$expected_list" ]; then
+    fail "$name (got: $(cat "$OUT_FILE"))"
+else
+    pass "$name"
+fi
+
+# A tracked symlink is skipped, even when it points at a file with an error.
+repo="$TMP_ROOT/symlink"
+make_repo "$repo"
+write_file "$repo" "a.sh" "$CLEAN_BASH"
+write_file "$repo" "bad-target" "$SC2145_BASH"
+ln -s bad-target "$repo/link.sh"
+track "$repo" a.sh link.sh
+run_runner "$repo"
+check "tracked symlinks are skipped" 0 "checking 1 files"
+
 # --- Loud failures instead of a silent pass ----------------------------------
+
+run_runner --bogus "$MIXED"
+check "unknown option fails" 2 "unknown option: --bogus"
+
+run_runner "$MIXED" "$MIXED"
+check "more than one ROOT fails" 2 "too many arguments"
+
+# A stub git that runs the real git (REAL_GIT) for every command except
+# "ls-files", which fails.
+REAL_GIT=$(command -v git)
+mkdir -p "$TMP_ROOT/failing-git-bin"
+cat > "$TMP_ROOT/failing-git-bin/git" <<'EOF'
+#!/bin/sh
+for arg in "$@"; do
+    [ "$arg" = ls-files ] && exit 1
+done
+exec "$REAL_GIT" "$@"
+EOF
+chmod +x "$TMP_ROOT/failing-git-bin/git"
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+REAL_GIT="$REAL_GIT" PATH="$TMP_ROOT/failing-git-bin:$PATH" \
+    "$RUNNER" "$MIXED" >"$OUT_FILE" 2>&1 || STATUS=$?
+check "git ls-files failure fails loudly" 2 "git ls-files failed"
+
 
 repo="$TMP_ROOT/no-shell"
 make_repo "$repo"
