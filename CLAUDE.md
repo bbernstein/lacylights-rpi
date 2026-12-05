@@ -157,7 +157,7 @@ sudo journalctl -u lacylights -f   # Follow logs
 - Test network routing (DMX on eth0, internet on wlan0)
 - Verify service auto-starts on reboot
 - Test one-command installer from clean state
-- Before pushing, run `tests/shellcheck-all.sh` (ShellCheck at `-S error` on every tracked shell script; the CI `shellcheck` job pins v0.11.0, while the older `release-index` and `update-script` steps still use the ShellCheck that comes preinstalled on the GitHub Actions runner) and the test scripts in `tests/` and `release-index/test.sh`
+- Before pushing, run `tests/shellcheck-all.sh` (ShellCheck at `-S error` on every tracked shell script; the CI `shellcheck` job pins v0.11.0, while the older `release-index` and `update-script` steps still use the ShellCheck that comes preinstalled on the GitHub Actions runner), every other `shellcheck` command in `.github/workflows/test.yml` (some of them fail on warnings too, not just errors), and the test scripts in `tests/` and `release-index/test.sh`
 
 ## CI/CD
 
