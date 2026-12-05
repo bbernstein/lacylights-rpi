@@ -40,3 +40,44 @@ jobs:
 
       - name: Run update-repos tests
         run: tests/update-repos-test.sh
+
+      - name: Run update wrapper tests
+        run: tests/update-repos-wrapper-test.sh
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # This downloads the linux x86_64 build, which matches ubuntu-latest.
+      # If runs-on ever moves to an arm64 runner, switch to the aarch64 build
+      # and its SHA-256.
+      - name: Install pinned ShellCheck
+        env:
+          SHELLCHECK_VERSION: v0.11.0
+          SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+        run: |
+          archive="$RUNNER_TEMP/shellcheck.tar.xz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --max-time 120 -o "$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  ${archive}" | sha256sum -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/shellcheck-${SHELLCHECK_VERSION}/shellcheck"
+          echo "$RUNNER_TEMP/shellcheck-${SHELLCHECK_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Check ShellCheck version
+        run: |
+          shellcheck --version
+          shellcheck --version | grep -qx 'version: 0.11.0'
+
+      - name: ShellCheck the new CI scripts (all levels)
+        run: shellcheck -x tests/shellcheck-all.sh tests/shellcheck-all-test.sh tests/update-repos-wrapper-test.sh
+
+      - name: Test the ShellCheck runner
+        run: tests/shellcheck-all-test.sh
+
+      - name: ShellCheck all shell scripts (errors only)
+        run: tests/shellcheck-all.sh
