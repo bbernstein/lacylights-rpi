@@ -15,6 +15,10 @@
 
 set -euo pipefail
 
+# A CDPATH from the caller's shell would make the relative "cd" below jump to
+# another folder.
+unset CDPATH
+
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/.." && pwd)"
 WRAPPER="$REPO_ROOT/scripts/update-repos-wrapper.sh"

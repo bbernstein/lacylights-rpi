@@ -11,16 +11,20 @@
 # setting; tracked files only, never symlinks;
 # a file in a merge conflict only once), that error-level findings fail, that
 # warning-only findings pass, that paths with spaces work, and that "--" (in
-# --list and in a real check) and a set GIT_DIR are handled. They also check
-# that the runner exits 2 instead of passing when ShellCheck is missing, when
-# the folder is not a git checkout, when git cannot list the files, when it
-# finds no shell files, or when it gets bad arguments.
+# --list and in a real check), a set GIT_DIR and a set CDPATH are handled.
+# They also check that the runner exits 2 instead of passing when ShellCheck
+# is missing, when the folder is not a git checkout, when git cannot list the
+# files, when it finds no shell files, or when it gets bad arguments.
 #
 # Needs shellcheck and git on PATH. No network, no sudo.
 #
 # Usage: tests/shellcheck-all-test.sh
 
 set -euo pipefail
+
+# A CDPATH from the caller's shell would make the relative "cd" below jump to
+# another folder.
+unset CDPATH
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNNER="$TEST_DIR/shellcheck-all.sh"
@@ -39,6 +43,14 @@ FAILURES=0
 TMP_ROOT=$(mktemp -d)
 TMP_ROOT=$(cd "$TMP_ROOT" && pwd -P)
 trap 'rm -rf "$TMP_ROOT"' EXIT
+
+# The fixture repos have no .shellcheckrc, so ShellCheck would fall back to
+# the user's own ~/.shellcheckrc (or $XDG_CONFIG_HOME/shellcheckrc). A
+# personal rc that turns off a check these cases need would make them fail,
+# so point HOME and XDG_CONFIG_HOME at an empty folder.
+mkdir "$TMP_ROOT/home"
+export HOME="$TMP_ROOT/home"
+export XDG_CONFIG_HOME="$TMP_ROOT/home/.config"
 
 # Git must never treat a folder under TMP_ROOT as part of an outer repo, even
 # if TMPDIR itself lives inside one.
@@ -259,6 +271,22 @@ STATUS=0
 expected_list="scripts/b.sh
 tests/shellcheck-all.sh
 top.sh"
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ "$(cat "$OUT_FILE")" != "$expected_list" ]; then
+    fail "$name (got: $(cat "$OUT_FILE"))"
+else
+    pass "$name"
+fi
+
+# A CDPATH set in the caller's shell must not move the default ROOT. Run the
+# runner by a relative path (as "tests/shellcheck-all.sh" is run before a
+# push) with CDPATH pointing at a decoy folder that also has a tests/ folder.
+mkdir -p "$TMP_ROOT/cdpath-decoy/tests"
+name="a set CDPATH does not change the default ROOT"
+OUT_FILE=$(mktemp "$TMP_ROOT/out.XXXXXX")
+STATUS=0
+(cd "$repo" && CDPATH="$TMP_ROOT/cdpath-decoy" tests/shellcheck-all.sh --list) >"$OUT_FILE" 2>&1 || STATUS=$?
 if [ "$STATUS" -ne 0 ]; then
     fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
 elif [ "$(cat "$OUT_FILE")" != "$expected_list" ]; then

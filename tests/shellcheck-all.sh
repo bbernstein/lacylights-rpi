@@ -5,7 +5,8 @@
 # A file is checked when git tracks it, it is a regular file (not a symlink),
 # and either its name ends in .sh or its first line is a sh, bash, dash or ksh
 # shebang (for example "#!/bin/bash", "#!/bin/sh", "#!/usr/bin/env bash",
-# "#!/usr/bin/env -S bash -e" or "#!/bin/busybox sh").
+# "#!/usr/bin/env -S bash -e" or "#!/bin/busybox sh"). The notes above
+# SHELL_NAME list the shebangs that are not picked.
 # Picking files by shebang means a new script in a new folder, or one with no
 # .sh name (like the NetworkManager dispatcher script), is checked without
 # anyone editing CI. Untracked files are never checked.
@@ -30,6 +31,10 @@
 # ShellCheck's do not. Any code other than 0 is a failure either way.
 
 set -euo pipefail
+
+# A CDPATH from the caller's shell would make the relative "cd" below jump to
+# another folder (and print its name), so the default ROOT would be wrong.
+unset CDPATH
 
 die() {
     echo "shellcheck-all: $1" >&2
@@ -98,6 +103,9 @@ fi
 # shell path ("#!/usr/bin/env -S SHELL=/bin/bash python3") is not read as
 # the shell either.
 # zsh and csh are left out on purpose: ShellCheck cannot check them.
+# Other shells ShellCheck knows ("#!/bin/ash", "#!/usr/bin/env ksh93",
+# "#!/usr/bin/env bats") are not picked by their shebang either; give such a
+# script a .sh name so it is checked.
 # Being picked does not mean ShellCheck 0.11.0 can pass the shebang. Without
 # -S, Linux hands everything after env to env as one word, so a shebang like
 # "#!/usr/bin/env -u NAME bash" does not run and ShellCheck reports SC2096.
