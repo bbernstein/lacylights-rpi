@@ -112,7 +112,14 @@ trap 'rm -f "$LIST_FILE"' EXIT
 git -C "$ROOT" ls-files -z > "$LIST_FILE" || die "git ls-files failed in $ROOT"
 
 FILES=()
+prev=""
 while IFS= read -r -d '' path; do
+    # During a merge conflict git lists a path once per stage (up to three
+    # times, one after another). Check it only once.
+    if [ "$path" = "$prev" ]; then
+        continue
+    fi
+    prev=$path
     full="$ROOT/$path"
     if [ ! -f "$full" ] || [ -L "$full" ]; then
         continue

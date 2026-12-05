@@ -7,14 +7,13 @@
 # fixture files (no commit is made, so no git identity is needed) and runs the
 # runner against it. The cases check which files are picked (.sh names and
 # sh/bash/dash/ksh shebangs, including env options and "busybox sh", but not a
-# shell name that is only an argument; tracked files only, never symlinks),
-# that error-level findings fail, that warning-only findings pass, that paths
-# with spaces work, that "--" (in --list and in a real check) and a set
-# GIT_DIR are handled, and that the
-# runner exits 2 instead of passing
-# when ShellCheck is missing, when the folder is not a git checkout, when git
-# cannot list the files, when it finds no shell files, or when it gets bad
-# arguments.
+# shell name that is only an argument; tracked files only, never symlinks;
+# a file in a merge conflict only once), that error-level findings fail, that
+# warning-only findings pass, that paths with spaces work, and that "--" (in
+# --list and in a real check) and a set GIT_DIR are handled. They also check
+# that the runner exits 2 instead of passing when ShellCheck is missing, when
+# the folder is not a git checkout, when git cannot list the files, when it
+# finds no shell files, or when it gets bad arguments.
 #
 # Needs shellcheck and git on PATH. No network, no sudo.
 #
@@ -347,6 +346,27 @@ else
     pass "$name"
 fi
 
+# A file in a merge conflict sits in the index once per stage (1, 2 and 3).
+# The runner must list and check it once. The stages are written straight
+# into the index, so no commit or git identity is needed.
+repo="$TMP_ROOT/conflict"
+make_repo "$repo"
+write_file "$repo" "a.sh" "$CLEAN_BASH"
+blob=$(git -C "$repo" hash-object -w a.sh)
+printf '100644 %s 1\ta.sh\n100644 %s 2\ta.sh\n100644 %s 3\ta.sh\n' \
+    "$blob" "$blob" "$blob" | git -C "$repo" update-index --index-info
+name="a file in a merge conflict is listed once"
+run_runner --list "$repo"
+if [ "$STATUS" -ne 0 ]; then
+    fail "$name (exit $STATUS, expected 0; output: $(cat "$OUT_FILE"))"
+elif [ "$(cat "$OUT_FILE")" != "a.sh" ]; then
+    fail "$name (got: $(cat "$OUT_FILE"))"
+else
+    pass "$name"
+fi
+run_runner "$repo"
+check "a file in a merge conflict is checked once" 0 "checking 1 files"
+
 # --- Loud failures instead of a silent pass ----------------------------------
 
 run_runner --bogus "$MIXED"
@@ -372,7 +392,6 @@ STATUS=0
 REAL_GIT="$REAL_GIT" PATH="$TMP_ROOT/failing-git-bin:$PATH" \
     "$RUNNER" "$MIXED" >"$OUT_FILE" 2>&1 || STATUS=$?
 check "git ls-files failure fails loudly" 2 "git ls-files failed"
-
 
 repo="$TMP_ROOT/no-shell"
 make_repo "$repo"
