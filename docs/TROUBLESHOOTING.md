@@ -688,19 +688,37 @@ default of 1 MB, so nginx rejects larger projects before the backend sees them.
 Updating the frontend or backend does not change the nginx config.
 
 **Solution:**
-Add `client_max_body_size 100m;` inside `location /graphql { ... }`, then test and reload nginx:
+Make sure `location /graphql` in `/etc/nginx/sites-available/lacylights` has these lines
+(add any that are missing), then test and reload nginx:
+
+```nginx
+    location /graphql {
+        client_max_body_size 100m;
+        # ... existing proxy_pass and proxy_set_header lines ...
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 120s;
+        proxy_read_timeout 120s;
+    }
+```
 
 ```bash
 ssh pi@lacylights.local
-sudo nano /etc/nginx/sites-available/lacylights   # add the line in location /graphql
+sudo nano /etc/nginx/sites-available/lacylights
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-If the Pi uses the captive-portal config (`/etc/nginx/sites-available/lacylights-captive`),
-add the same line to its `location /graphql` block.
+Pis set up with an older `setup/06-nginx-setup.sh` may have no timeout lines in
+`/graphql`, so nginx's 60s default applies. Without the 120s timeouts, a large import that
+takes longer than a minute can fail with 504 while the backend still saves the project,
+and importing again creates a duplicate.
 
-Re-running `sudo ./setup/06-nginx-setup.sh` from an up-to-date `~/lacylights-setup` also
-installs the fixed config, but replaces any other local edits to that file.
+If the Pi uses the captive-portal config (`/etc/nginx/sites-available/lacylights-captive`),
+add `client_max_body_size 100m;` to its `location /graphql` block too.
+
+Re-running `sudo ./setup/06-nginx-setup.sh` from an up-to-date `~/lacylights-setup`
+installs the whole fixed config instead, but replaces any other local edits to that file.
+In-app updates do not change nginx config yet
+([#85](https://github.com/bbernstein/lacylights-rpi/issues/85)).
 
 ## Getting More Help
 
