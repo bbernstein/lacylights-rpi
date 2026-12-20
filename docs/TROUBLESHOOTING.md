@@ -673,6 +673,35 @@ npm install --production
 npm run build
 ```
 
+## Import Issues
+
+### Project Import Fails with Status Code 413
+
+**Symptoms:**
+- Importing a project shows "Failed to import project ... Received status code 413"
+- `/var/log/nginx/lacylights-error.log` shows `client intended to send too large body`
+
+**Cause:**
+An import sends the whole project JSON in one request to `/graphql`. Pis set up
+before nginx's `/graphql` block raised `client_max_body_size` use the nginx
+default of 1 MB, so nginx rejects larger projects before the backend sees them.
+Updating the frontend or backend does not change the nginx config.
+
+**Solution:**
+Add `client_max_body_size 100m;` inside `location /graphql { ... }`, then test and reload nginx:
+
+```bash
+ssh pi@lacylights.local
+sudo nano /etc/nginx/sites-available/lacylights   # add the line in location /graphql
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+If the Pi uses the captive-portal config (`/etc/nginx/sites-available/lacylights-captive`),
+add the same line to its `location /graphql` block.
+
+Re-running `sudo ./setup/06-nginx-setup.sh` from an up-to-date `~/lacylights-setup` also
+installs the fixed config, but replaces any other local edits to that file.
+
 ## Getting More Help
 
 ### Collect Diagnostic Information
