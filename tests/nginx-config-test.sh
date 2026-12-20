@@ -7,6 +7,8 @@
 # and the nginx default (1m) rejects anything larger with 413 before the
 # backend sees it. A 1.4 MB export failed this way on a Pi.
 #
+# It also checks that the two copies of the main site config are identical.
+#
 # Usage: tests/nginx-config-test.sh
 
 set -euo pipefail
@@ -140,11 +142,30 @@ EOF
     fi
 }
 
+# The main site config ships twice: deploy.sh installs nginx/lacylights and
+# setup/06-nginx-setup.sh installs config/nginx/sites-available/lacylights,
+# both to /etc/nginx/sites-available/lacylights. They must stay identical, or a
+# Pi gets different proxy timeouts and limits depending on how it was set up.
+MAIN_COPIES=(
+    "nginx/lacylights"
+    "config/nginx/sites-available/lacylights"
+)
+
+check_copies_identical() {
+    local first="$1" second="$2"
+    if cmp -s "$REPO_ROOT/$first" "$REPO_ROOT/$second"; then
+        pass "$first and $second are identical"
+    else
+        fail "$first and $second are identical (diff them and copy the change to both)"
+    fi
+}
+
 echo "nginx config tests"
 self_test
 for config in "${CONFIGS[@]}"; do
     check_config "$config"
 done
+check_copies_identical "${MAIN_COPIES[0]}" "${MAIN_COPIES[1]}"
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES check(s) failed" >&2
