@@ -35,6 +35,7 @@ fail() { echo "  FAIL - $1" >&2; FAILURES=$((FAILURES + 1)); }
 
 # Print the body of the first "location /graphql {" block in a config file.
 # Tracks brace depth so nested blocks (if (...) { }) stay inside the block.
+# Braces after a # are comments and do not count.
 graphql_block() {
     awk '
         !inblock && $0 ~ /^[[:space:]]*location[[:space:]]+\/graphql[[:space:]]*\{/ {
@@ -42,6 +43,7 @@ graphql_block() {
         }
         inblock {
             line = $0
+            sub(/#.*/, "", line)
             opens = gsub(/\{/, "{", line)
             closes = gsub(/\}/, "}", line)
             depth += opens - closes
@@ -119,6 +121,7 @@ server {
         if ($request_method = OPTIONS) {
             return 204;
         }
+        # A closing brace } in a comment must not end the block
         client_max_body_size 2m;
     }
     location / {
@@ -128,9 +131,9 @@ server {
 EOF
     block="$(graphql_block "$tmp")"
     if [ "$(printf '%s\n' "$block" | body_size_value)" = "2m" ]; then
-        pass "self-test: reads the /graphql value past a nested block, ignoring comments and other blocks"
+        pass "self-test: reads the /graphql value past a nested block and a commented brace, ignoring comments and other blocks"
     else
-        fail "self-test: reads the /graphql value past a nested block, ignoring comments and other blocks"
+        fail "self-test: reads the /graphql value past a nested block and a commented brace, ignoring comments and other blocks"
     fi
 
     if [ "$(size_to_bytes 100m)" = "104857600" ] && [ "$(size_to_bytes 512k)" = "524288" ] \
