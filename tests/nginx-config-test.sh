@@ -37,7 +37,8 @@ fail() { echo "  FAIL - $1" >&2; FAILURES=$((FAILURES + 1)); }
 # Tracks brace depth so nested blocks (if (...) { }) stay inside the block.
 # Braces after a # are comments and do not count.
 # Limits: reads only the first /graphql block, and its opening brace must be on
-# the "location /graphql" line. That matches every config this test checks.
+# the "location /graphql" line. A # inside a quoted string also counts as the
+# start of a comment. All of this matches every config this test checks.
 graphql_block() {
     awk '
         !inblock && $0 ~ /^[[:space:]]*location[[:space:]]+\/graphql[[:space:]]*\{/ {
@@ -71,13 +72,30 @@ size_to_bytes() {
     esac
 }
 
+# Classify a client_max_body_size value: prints "invalid", "unlimited" (any
+# zero size such as 0, 0k or 0m, which nginx treats as no limit), "small"
+# (below MIN_BODY_BYTES) or "ok".
+classify_body_size() {
+    local bytes
+    bytes="$(size_to_bytes "$1")"
+    if [ -z "$bytes" ]; then
+        echo invalid
+    elif [ "$bytes" -eq 0 ]; then
+        echo unlimited
+    elif [ "$bytes" -lt "$MIN_BODY_BYTES" ]; then
+        echo small
+    else
+        echo ok
+    fi
+}
+
 # Print the client_max_body_size value of a /graphql block, without comments.
 body_size_value() {
     sed -e 's/#.*//' | awk '$1 == "client_max_body_size" { v = $2; sub(/;$/, "", v); print v }' | tail -n 1
 }
 
 check_config() {
-    local rel="$1" file="$REPO_ROOT/$1" block value bytes
+    local rel="$1" file="$REPO_ROOT/$1" block value
     if [ ! -f "$file" ]; then
         fail "$rel exists"
         return
@@ -95,17 +113,13 @@ check_config() {
         return
     fi
 
-    bytes="$(size_to_bytes "$value")"
-    if [ -z "$bytes" ]; then
-        fail "$rel client_max_body_size '$value' is a valid nginx size"
-    elif [ "$value" = "0" ]; then
-        # 0 disables the check entirely; allowed, but say so.
-        pass "$rel client_max_body_size is 0 (unlimited)"
-    elif [ "$bytes" -lt "$MIN_BODY_BYTES" ]; then
-        fail "$rel client_max_body_size $value is at least $((MIN_BODY_BYTES / 1024 / 1024))m"
-    else
-        pass "$rel client_max_body_size $value in location /graphql"
-    fi
+    case "$(classify_body_size "$value")" in
+        invalid) fail "$rel client_max_body_size '$value' is a valid nginx size" ;;
+        # A zero size disables the check entirely; allowed, but say so.
+        unlimited) pass "$rel client_max_body_size $value (unlimited)" ;;
+        small) fail "$rel client_max_body_size $value is at least $((MIN_BODY_BYTES / 1024 / 1024))m" ;;
+        *) pass "$rel client_max_body_size $value in location /graphql" ;;
+    esac
 }
 
 # Self-tests of the parsing helpers, so a broken parser cannot pass every config.
@@ -144,6 +158,14 @@ EOF
         pass "self-test: size_to_bytes handles k/m/g, plain bytes and rejects bad units"
     else
         fail "self-test: size_to_bytes handles k/m/g, plain bytes and rejects bad units"
+    fi
+
+    if [ "$(classify_body_size 0)" = "unlimited" ] && [ "$(classify_body_size 0m)" = "unlimited" ] \
+        && [ "$(classify_body_size 0k)" = "unlimited" ] && [ "$(classify_body_size 1m)" = "small" ] \
+        && [ "$(classify_body_size 100m)" = "ok" ] && [ "$(classify_body_size 100mb)" = "invalid" ]; then
+        pass "self-test: classify_body_size treats any zero size as unlimited, flags small and invalid sizes"
+    else
+        fail "self-test: classify_body_size treats any zero size as unlimited, flags small and invalid sizes"
     fi
 }
 
