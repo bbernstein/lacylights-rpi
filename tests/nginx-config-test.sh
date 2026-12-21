@@ -36,6 +36,8 @@ fail() { echo "  FAIL - $1" >&2; FAILURES=$((FAILURES + 1)); }
 # Print the body of the first "location /graphql {" block in a config file.
 # Tracks brace depth so nested blocks (if (...) { }) stay inside the block.
 # Braces after a # are comments and do not count.
+# Limits: reads only the first /graphql block, and its opening brace must be on
+# the "location /graphql" line. That matches every config this test checks.
 graphql_block() {
     awk '
         !inblock && $0 ~ /^[[:space:]]*location[[:space:]]+\/graphql[[:space:]]*\{/ {
@@ -110,7 +112,6 @@ check_config() {
 self_test() {
     local tmp block
     tmp="$(mktemp)"
-    trap 'rm -f "$tmp"' RETURN
 
     cat > "$tmp" <<'EOF'
 server {
@@ -130,6 +131,7 @@ server {
 }
 EOF
     block="$(graphql_block "$tmp")"
+    rm -f "$tmp"
     if [ "$(printf '%s\n' "$block" | body_size_value)" = "2m" ]; then
         pass "self-test: reads the /graphql value past a nested block and a commented brace, ignoring comments and other blocks"
     else
