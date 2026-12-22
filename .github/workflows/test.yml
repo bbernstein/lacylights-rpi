@@ -44,6 +44,15 @@ jobs:
       - name: Run update wrapper tests
         run: tests/update-repos-wrapper-test.sh
 
+  nginx-config:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run nginx config tests
+        run: tests/nginx-config-test.sh
+
   shellcheck:
     runs-on: ubuntu-latest
     permissions:
@@ -74,7 +83,7 @@ jobs:
           shellcheck --version | grep -qx 'version: 0.11.0'
 
       - name: ShellCheck the new CI scripts (all levels)
-        run: shellcheck -x tests/shellcheck-all.sh tests/shellcheck-all-test.sh tests/update-repos-wrapper-test.sh
+        run: shellcheck -x tests/shellcheck-all.sh tests/shellcheck-all-test.sh tests/update-repos-wrapper-test.sh tests/nginx-config-test.sh
 
       - name: Test the ShellCheck runner
         run: tests/shellcheck-all-test.sh

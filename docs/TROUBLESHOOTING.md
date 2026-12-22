@@ -673,6 +673,53 @@ npm install --production
 npm run build
 ```
 
+## Import Issues
+
+### Project Import Fails with Status Code 413
+
+**Symptoms:**
+- Importing a project shows "Failed to import project ... Received status code 413"
+- `/var/log/nginx/lacylights-error.log` shows `client intended to send too large body`
+
+**Cause:**
+An import sends the whole project JSON in one request to `/graphql`. Pis set up
+before nginx's `/graphql` block raised `client_max_body_size` use the nginx
+default of 1 MB, so nginx rejects larger projects before the backend sees them.
+Updating the frontend or backend does not change the nginx config.
+
+**Solution:**
+Make sure `location /graphql` in `/etc/nginx/sites-available/lacylights` has these lines
+(add any that are missing), then test and reload nginx:
+
+```nginx
+    location /graphql {
+        client_max_body_size 100m;
+        # ... existing proxy_pass and proxy_set_header lines ...
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 120s;
+        proxy_read_timeout 120s;
+    }
+```
+
+```bash
+ssh pi@lacylights.local
+sudo nano /etc/nginx/sites-available/lacylights
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Pis set up with an older `setup/06-nginx-setup.sh` may have no timeout lines in
+`/graphql`, so nginx's 60s default applies. Without the 120s timeouts, a large import that
+takes longer than a minute can fail with 504 while the backend still saves the project,
+and importing again creates a duplicate.
+
+If the Pi uses the captive-portal config (`/etc/nginx/sites-available/lacylights-captive`),
+add `client_max_body_size 100m;` to its `location /graphql` block too.
+
+Re-running `sudo ./setup/06-nginx-setup.sh` from an up-to-date `~/lacylights-setup`
+installs the whole fixed config instead, but replaces any other local edits to that file.
+In-app updates do not change nginx config yet
+([#85](https://github.com/bbernstein/lacylights-rpi/issues/85)).
+
 ## Getting More Help
 
 ### Collect Diagnostic Information
