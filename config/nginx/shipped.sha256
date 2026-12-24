@@ -1,0 +1,14 @@
+# SHA-256 of every version of the nginx site files that LacyLights has shipped,
+# as "<sha256>  <site name>". update-platform.sh replaces an installed site
+# only when its hash is listed here. Add a line when a site file changes;
+# never remove one. tests/nginx-config-test.sh checks the current files.
+7edfdb0d5983064b56306fc1d7a495aa84fd1f3827aa9d80d21fd2473eb0f849  lacylights
+1af19e420ea4e6847e0d76fa2421498e5451720d4d954d4b768879ef3d9f317d  lacylights
+0371d4f037bd042b8ea22a7deb398c0e6adb8236c68d42f555e65f92b1c5a22e  lacylights
+12e4c38edd7b4b55aad13133b0794d2cf0afa14630fd4c3331023fc41f10e731  lacylights
+92eadd2b2257afd3d80223b80ed303fdb43f285f8bea503f60e7fb5f9fd7d978  lacylights
+f410bb82e522657c7a130cad9a7b4e72dae36b726c34619d5cba2a8f1ff570ed  lacylights
+6ce4e76bb8d136cfc30e2a0965a5dd0be8ec94b0c702737ce723ff5a7b12d30d  lacylights
+640aa3cf1ad0d555a5059dc7559002b17e4eb31fd891941bda10279ddc1dd065  lacylights
+c02ada58b365f7fa876edf052a2690cf1a25469357f82a41bb418696f54d7339  lacylights-captive
+657ae070370ed43397cf7085bc3e5b8bb72c4b5ba5534119c29288280ff56d95  lacylights-captive

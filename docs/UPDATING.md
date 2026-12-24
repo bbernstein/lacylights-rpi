@@ -9,6 +9,59 @@ Guide for updating the LacyLights system, packages, and dependencies.
 3. **Dependency Updates** - Node.js, npm packages
 4. **Firmware Updates** - Raspberry Pi firmware
 
+## Platform Updates (from the web interface)
+
+The update page lists **lacylights-rpi** next to the frontend and backend. It
+is the platform itself: the update scripts and the nginx site config. It can
+be updated to version 0.2.23 or later.
+
+What a platform update does:
+
+- Downloads the release from dist.lacylights.com and checks its SHA-256. A
+  release that fails any check changes nothing.
+- Replaces an nginx site config (the main site and the captive portal) only if
+  it is still a version LacyLights shipped. A config you edited by hand is
+  kept, and the update page shows a note about it. A new config that nginx
+  rejects is put back.
+- Replaces the update scripts in `/opt/lacylights/scripts/`, and the WiFi and
+  button scripts there if the Pi already has them.
+
+It does not change systemd units, sudoers, polkit, NetworkManager files or OS
+packages.
+
+`setup/06-nginx-setup.sh` and `scripts/deploy.sh` record the platform version
+only when the Pi then holds every script and nginx site that a platform update
+would install from that checkout. Otherwise they remove the record, naming any
+files that differ; the update page shows the version as unknown, and a platform
+update installs the rest. A failure to record does not stop either script.
+
+Every setup script that replaces one of those files removes the record first, so
+after running one of them, or after a deployment that stopped partway, the
+version shows as unknown until a platform update, `deploy.sh` or
+`setup/06-nginx-setup.sh` records it.
+
+`deploy.sh` does not install `wifi-mode-check.sh` or `gpio-button-monitor.sh`.
+A platform update (where the Pi already has them) and
+`setup/05-service-install-go.sh` do. A platform update does not restart them:
+the new versions take effect after a restart of the Pi (`sudo reboot`).
+
+From a shell on the Pi:
+
+```bash
+sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi          # latest
+sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi v0.2.23  # one version
+cat /opt/lacylights/platform/.lacylights-version                            # installed
+```
+
+`update-repos.sh update-all` also updates the platform; run it with `sudo`.
+
+### Pis without the platform updater
+
+A Pi set up before platform updates existed has no platform updater yet, and
+`update-repos.sh update lacylights-rpi` fails there with "Invalid repository
+name". Start its first platform update from the update page, after updating the
+backend. The shell commands above work from then on.
+
 ## Application Updates
 
 ### Updating LacyLights Code

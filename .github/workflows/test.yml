@@ -44,6 +44,9 @@ jobs:
       - name: Run update wrapper tests
         run: tests/update-repos-wrapper-test.sh
 
+      - name: Run platform update tests
+        run: tests/update-platform-test.sh
+
   nginx-config:
     runs-on: ubuntu-latest
     steps:
@@ -83,7 +86,7 @@ jobs:
           shellcheck --version | grep -qx 'version: 0.11.0'
 
       - name: ShellCheck the new CI scripts (all levels)
-        run: shellcheck -x tests/shellcheck-all.sh tests/shellcheck-all-test.sh tests/update-repos-wrapper-test.sh tests/nginx-config-test.sh
+        run: shellcheck -x tests/shellcheck-all.sh tests/shellcheck-all-test.sh tests/update-repos-wrapper-test.sh tests/nginx-config-test.sh tests/update-platform-test.sh scripts/update-platform.sh
 
       - name: Test the ShellCheck runner
         run: tests/shellcheck-all-test.sh

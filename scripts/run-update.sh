@@ -5,6 +5,10 @@
 # It validates all inputs to prevent command injection attacks.
 #
 # Usage: run-update.sh <repository> [version]
+#
+# The next line tells the backend that this copy can update the platform.
+# supports: lacylights-rpi
+#
 # Arguments must be validated before being used in any command.
 
 set -euo pipefail
@@ -45,12 +49,12 @@ VERSION="${2:-}"
 # Whitelist validation for repository name
 # Only allow known repository names to prevent injection
 case "$REPOSITORY" in
-    lacylights-go|lacylights-fe)
+    lacylights-go|lacylights-fe|lacylights-rpi)
         # Valid repository
         ;;
     *)
         echo "ERROR: Invalid repository name: $REPOSITORY" >&2
-        echo "Must be one of: lacylights-go, lacylights-fe" >&2
+        echo "Must be one of: lacylights-go, lacylights-fe, lacylights-rpi" >&2
         exit 1
         ;;
 esac
@@ -78,7 +82,9 @@ fi
 
 # Run the update with validated arguments
 # Arguments are passed directly, not through bash -c
-if [ -n "$VERSION" ]; then
+if [ "$REPOSITORY" = "lacylights-rpi" ]; then
+    exec "$SCRIPT_DIR/update-platform.sh" "${VERSION:-latest}" >> "$LOG_FILE" 2>&1
+elif [ -n "$VERSION" ]; then
     exec "$UPDATE_SCRIPT" update "$REPOSITORY" "$VERSION" >> "$LOG_FILE" 2>&1
 else
     exec "$UPDATE_SCRIPT" update "$REPOSITORY" >> "$LOG_FILE" 2>&1

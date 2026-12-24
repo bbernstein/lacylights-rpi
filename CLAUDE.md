@@ -12,6 +12,7 @@ LacyLights RPi is a **production deployment platform** for running LacyLights on
 - Hosts two application components:
   - lacylights-go (backend API server)
   - lacylights-fe (web frontend via Next.js server)
+- Updates itself (the `lacylights-rpi` component) from the web interface with `scripts/update-platform.sh`
 - Manages systemd services for automatic startup
 - Configures dual-network (WiFi for internet + Ethernet for DMX)
 - Provides diagnostic and maintenance utilities
@@ -93,6 +94,8 @@ lacylights-rpi/
 |------|---------|
 | `/opt/lacylights/backend/` | Go backend binary and data |
 | `/opt/lacylights/frontend-src/` | Frontend application files |
+| `/opt/lacylights/scripts/` | Update scripts, replaced by platform updates |
+| `/opt/lacylights/platform/` | Installed platform version (`.lacylights-version`) and the update `notice` |
 | `/etc/systemd/system/lacylights.service` | systemd service |
 | `/etc/sudoers.d/lacylights` | WiFi management permissions |
 | `~/lacylights-setup/` | Setup scripts and utilities |
@@ -150,6 +153,15 @@ sudo systemctl stop lacylights     # Stop
 sudo journalctl -u lacylights -f   # Follow logs
 ```
 
+### Platform Updates
+`scripts/update-platform.sh` (root, via `run-update.sh lacylights-rpi [version]`) installs a lacylights-rpi release on a Pi: the nginx sites and the update scripts. It does not change systemd units, sudoers, polkit, NetworkManager files or OS packages.
+
+- **When an nginx site file changes** (`nginx/lacylights`, `config/nginx/sites-available/lacylights`, `nginx/sites-available/lacylights-captive`), add its new SHA-256 to `config/nginx/shipped.sha256` and keep the old lines. A Pi's file is replaced only when its hash is listed. `tests/nginx-config-test.sh` checks this.
+- The line `# supports: lacylights-rpi` in `run-update.sh` is read by the backend; do not change it.
+- Releases must hold the files that `validate_package` requires, including the `nginx/` folder.
+- The installed version is recorded by the updater, and by `setup/06-nginx-setup.sh` and `scripts/deploy.sh` only when the Pi holds every file an update would install from that checkout (`update-platform.sh list-files` and `record-version`). Otherwise, or when that fails, they remove the record and carry on. What an update installs is listed once, in the arrays at the top of `update-platform.sh`.
+- **Every script that changes one of those files removes the record first** (`setup/02`, `04`, `05-service-install-go`, `06` and `deploy.sh`); only `setup/06` and `deploy.sh` write it again. `update-platform.sh` is the exception: a failed update leaves the record alone, because the backend relies on that. A new script of this kind needs the removal and a case in `tests/update-platform-test.sh`.
+
 ## Testing Guidelines
 
 - Test scripts on a fresh Pi image before release
@@ -163,7 +175,7 @@ sudo journalctl -u lacylights -f   # Follow logs
 
 | Workflow | File | Purpose |
 |----------|------|---------|
-| Test | `test.yml` | PR and main checks: `release-index` (release index tests), `update-script` (update-repos and wrapper tests), `shellcheck` (pinned ShellCheck v0.11.0 at `-S error` on every shell script, picked by `.sh` name or shebang) |
+| Test | `test.yml` | PR and main checks: `release-index` (release index tests), `update-script` (update-repos, wrapper and platform update tests), `shellcheck` (pinned ShellCheck v0.11.0 at `-S error` on every shell script, picked by `.sh` name or shebang) |
 | Release | `release.yml` | Create release, upload to dist.lacylights.com |
 
 Raising the `shellcheck` job to `-S warning` is planned as a separate change (tracked in [issue #82](https://github.com/bbernstein/lacylights-rpi/issues/82)).

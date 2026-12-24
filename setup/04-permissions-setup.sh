@@ -65,6 +65,10 @@ sudo mkdir -p /opt/lacylights/{backend,frontend-src,mcp,scripts,repos,backups,lo
 sudo chown -R lacylights:lacylights /opt/lacylights
 sudo chmod -R 755 /opt/lacylights
 
+# No record while the files it describes change; missing is safe
+sudo rm -f /opt/lacylights/platform/.lacylights-version ||
+    print_error "Could not remove the platform version record"
+
 # Copy update scripts to /opt/lacylights/scripts/
 if [ -f "$REPO_DIR/scripts/update-repos.sh" ]; then
     print_info "Installing version management scripts..."
@@ -85,6 +89,13 @@ if [ -f "$REPO_DIR/scripts/update-repos.sh" ]; then
 else
     print_error "Warning: update-repos.sh not found at $REPO_DIR/scripts/update-repos.sh"
 fi
+
+# Scripts the backend needs to update itself and the platform
+for script in run-update.sh self-update.sh update-platform.sh; do
+    sudo cp "$REPO_DIR/scripts/$script" /opt/lacylights/scripts/
+    sudo chmod 755 "/opt/lacylights/scripts/$script"
+    sudo chown lacylights:lacylights "/opt/lacylights/scripts/$script"
+done
 
 print_success "Application directories created"
 

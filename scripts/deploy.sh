@@ -493,10 +493,48 @@ if [ "$DEPLOY_BACKEND" = true ]; then
     print_success "Backend binary synced"
 fi
 
+# A platform update that was cut off left a record of its nginx change. This
+# run has installed and loaded its own config, so that record is out of date.
+settle_nginx_change() {
+    ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/nginx-change" ||
+        print_warning "could not remove the record of an unfinished nginx change"
+}
+
+# No record while the files it describes change, and none after a failure.
+# A missing record is safe: the next platform update installs everything.
+forget_platform_version() {
+    ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/.lacylights-version" ||
+        print_warning "could not remove the recorded platform version"
+}
+
+# Record the platform version this checkout comes from, but only when the Pi
+# now holds everything a platform update would install from it. This script
+# does not install all of that, so the Pi is asked. Best effort: it never stops
+# the deployment, and without a record the next update installs everything.
+record_platform_version() {
+    local version files
+    if [ "$NGINX_DEPLOYED" != true ]; then
+        print_warning "nginx was not updated, so the platform version is not recorded"
+    elif version=$(cat "$LOCAL_DIR/VERSION") &&
+        files=$("$LOCAL_DIR/scripts/update-platform.sh" list-files "$LOCAL_DIR") &&
+        printf '%s\n' "$files" |
+        ssh "$PI_HOST" "sudo /opt/lacylights/scripts/update-platform.sh record-version v${version#v}"; then
+        return 0
+    else
+        print_warning "the platform version could not be recorded"
+    fi
+    forget_platform_version
+    print_info "A platform update installs everything and records it"
+}
+
 # Deploy system configuration files (nginx and frontend service)
 print_header "Deploying System Configuration"
 
+# Before the first change to a file that a platform update installs
+forget_platform_version
+
 # Deploy nginx configuration
+NGINX_DEPLOYED=false
 if [ -f "$LOCAL_DIR/nginx/lacylights" ]; then
     print_info "Deploying nginx configuration..."
     cat "$LOCAL_DIR/nginx/lacylights" | ssh "$PI_HOST" "sudo tee /etc/nginx/sites-available/lacylights > /dev/null"
@@ -510,6 +548,8 @@ if [ -f "$LOCAL_DIR/nginx/lacylights" ]; then
         # Reload nginx to apply changes
         ssh "$PI_HOST" "sudo systemctl reload nginx"
         print_success "nginx reloaded"
+        NGINX_DEPLOYED=true
+        settle_nginx_change
     else
         print_error "nginx configuration test failed"
         print_warning "Continuing with deployment, but nginx may not be configured correctly"
@@ -578,6 +618,7 @@ if [ "$DEPLOY_BACKEND" = true ]; then
         "update-repos.sh"
         "update-repos-wrapper.sh"
         "self-update.sh"
+        "update-platform.sh"
         "run-update.sh"
     )
 
@@ -608,6 +649,9 @@ if [ "$DEPLOY_BACKEND" = true ]; then
 
     print_success "Update scripts deployed"
 fi
+
+# After the scripts, and also with --frontend-only: the nginx step above always runs
+record_platform_version
 
 # Setup version management directories
 print_header "Setting Up Version Management"

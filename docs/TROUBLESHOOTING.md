@@ -23,6 +23,95 @@ ssh pi@lacylights.local '~/lacylights-setup/utils/view-logs.sh -n 100'
 ssh pi@lacylights.local '~/lacylights-setup/utils/view-logs.sh -e'
 ```
 
+## Platform Update Issues
+
+The output of a platform update started from the update page is in
+`/opt/lacylights/logs/update.log`. An update run from a shell prints to the
+terminal instead.
+
+### "nginx config was edited by hand and was not updated"
+
+The platform update kept an nginx file because it does not match any version
+LacyLights shipped, or because it is a symbolic link. Everything else was
+updated. To move the main site to the current config:
+
+1. Find the installed version:
+   `cat /opt/lacylights/platform/.lacylights-version`
+   If that file does not exist, run the update in step 5 first: it records the
+   version.
+2. Compare your file, `cat /etc/nginx/sites-available/lacylights`, with the one
+   of that release. It is at
+   `https://github.com/bbernstein/lacylights-rpi/blob/<version>/config/nginx/sites-available/lacylights`,
+   with `<version>` as printed (for example `v0.2.23`). Do not take it from the
+   default branch, which can be newer than your release: the note would stay.
+3. Keep a copy of your file outside `sites-available`:
+   `sudo cp /etc/nginx/sites-available/lacylights /etc/nginx/lacylights.mine`
+4. Save the new file as `/etc/nginx/sites-available/lacylights` (with
+   `sudo`). If that path is a symbolic link, remove the link first, so that a
+   regular file takes its place. Then check and load it:
+   `sudo nginx -t && sudo systemctl reload nginx`
+5. Update again to clear the note. The update page offers no update to the
+   version that is already installed, so run it on the Pi:
+   `sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi`
+   (**Update All** also does it, when another component has an update).
+
+If you need to keep your changes, keep your file and copy over only what you
+want from the new one. Later platform updates will keep leaving it alone.
+
+The captive portal file is treated the same way, and causes the same note. On
+the Pi it is `/etc/nginx/sites-available/lacylights-captive`. In the repository
+it is `nginx/sites-available/lacylights-captive` (not under `config/`); take it
+from the same release tag. `sudo nginx -t` checks this file only while the site
+is enabled (linked in `/etc/nginx/sites-enabled/`).
+
+### "nginx config test already fails" or nginx is missing
+
+Fix nginx first (`sudo nginx -t` shows the problem), then update again. While
+an update has left a note, an update to the installed version runs again, so it
+applies the new nginx config and clears the note:
+
+```bash
+sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi
+```
+
+If the note then says the nginx site file is missing, nginx was never set up
+for LacyLights on this Pi: run `setup/06-nginx-setup.sh` from the repository,
+then update once more to clear the note.
+
+### The platform update failed
+
+A failed update leaves the recorded version unchanged. If nginx rejected the
+new config, the old one was put back; copies are in
+`/etc/nginx/<name>.bak-<date>_<time>`.
+
+An update that was cut off while changing nginx (power loss, reboot) is undone
+at the start of the next platform update, which then carries on and installs
+the release as usual. Only a site file that still holds what the cut-off update
+was installing, or that is missing, is put back. A file you have changed since
+is kept, and the update page shows the "edited by hand" note. Running
+`scripts/deploy.sh` or `setup/06-nginx-setup.sh` successfully also clears the
+unfinished change.
+
+If nginx did not start after a power loss, the web interface is down, so run
+the update from a shell and then start nginx:
+
+```bash
+sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi
+sudo nginx -t && sudo systemctl start nginx
+```
+
+### "nginx-change is not valid" or a backup "is missing"
+
+`/opt/lacylights/platform/nginx-change` records an nginx change that did not
+finish: the time stamp of the backups, and for each site the SHA-256 of the
+file that was being installed. No platform update runs until it is settled.
+Check the nginx files by hand (`sudo nginx -t`, and compare them with the
+backups in `/etc/nginx/`), then remove the record:
+
+```bash
+sudo rm /opt/lacylights/platform/nginx-change
+```
+
 ## Service Issues
 
 ### Service Won't Start After Boot (Network Issues)
@@ -688,6 +777,22 @@ default of 1 MB, so nginx rejects larger projects before the backend sees them.
 Updating the frontend or backend does not change the nginx config.
 
 **Solution:**
+Run a platform update, which installs the current nginx config: choose
+**lacylights-rpi** on the update page, or run this on the Pi:
+
+```bash
+sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi
+```
+
+A Pi that has never had a platform update takes the first one from the update
+page only: see
+[Pis without the platform updater](UPDATING.md#pis-without-the-platform-updater).
+A platform update keeps a file that was
+[edited by hand](#nginx-config-was-edited-by-hand-and-was-not-updated).
+
+**Alternative: edit the file by hand.** The file then counts as edited by hand:
+later platform updates keep it, so it misses later nginx fixes.
+
 Make sure `location /graphql` in `/etc/nginx/sites-available/lacylights` has these lines
 (add any that are missing), then test and reload nginx:
 
@@ -717,8 +822,6 @@ add `client_max_body_size 100m;` to its `location /graphql` block too.
 
 Re-running `sudo ./setup/06-nginx-setup.sh` from an up-to-date `~/lacylights-setup`
 installs the whole fixed config instead, but replaces any other local edits to that file.
-In-app updates do not change nginx config yet
-([#85](https://github.com/bbernstein/lacylights-rpi/issues/85)).
 
 ## Getting More Help
 

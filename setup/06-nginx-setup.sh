@@ -61,6 +61,9 @@ sudo systemctl stop nginx
 print_info "Installing LacyLights nginx configuration..."
 
 if [ -f "$REPO_DIR/config/nginx/sites-available/lacylights" ]; then
+    # No record while the files it describes change; missing is safe
+    sudo rm -f /opt/lacylights/platform/.lacylights-version ||
+        print_warning "Could not remove the platform version record"
     sudo cp "$REPO_DIR/config/nginx/sites-available/lacylights" \
         /etc/nginx/sites-available/lacylights
     print_success "Nginx configuration installed"
@@ -108,6 +111,10 @@ else
     exit 1
 fi
 
+# An unfinished platform update is out of date: this config replaced its change
+sudo rm -f /opt/lacylights/platform/nginx-change ||
+    print_warning "Could not remove the record of an unfinished nginx change"
+
 # Enable and start nginx
 print_info "Enabling and starting nginx..."
 sudo systemctl enable nginx
@@ -118,6 +125,23 @@ if systemctl is-active --quiet nginx; then
 else
     print_error "Nginx failed to start"
     exit 1
+fi
+
+# The version is recorded only when everything an update installs is in place,
+# so that running this alone on an older Pi does not hide the rest from an update
+record_platform_version() {
+    local version files
+    version=$(cat "$REPO_DIR/VERSION") &&
+        files=$(bash "$REPO_DIR/scripts/update-platform.sh" list-files "$REPO_DIR") &&
+        printf '%s\n' "$files" |
+        sudo bash "$REPO_DIR/scripts/update-platform.sh" record-version "v${version#v}"
+}
+# Best effort: a missing record is safe, the next update installs everything.
+# Removed again on failure: an update that held the lock may have written one.
+if ! record_platform_version; then
+    print_warning "Could not record the platform version; a platform update installs everything and records it"
+    sudo rm -f /opt/lacylights/platform/.lacylights-version ||
+        print_warning "Could not remove the old platform version record"
 fi
 
 print_header "Nginx Setup Complete"

@@ -1,7 +1,8 @@
 #!/bin/bash
 
 # LacyLights Repository Update Script for Raspberry Pi
-# This script manages version updates for all three LacyLights components
+# This script manages version updates for the LacyLights components: the
+# frontend, the backend and the platform (lacylights-rpi, see update-platform.sh)
 
 set -e  # Exit on error
 
@@ -36,6 +37,9 @@ BACKEND_HEALTH_MAX_TIME=2
 # the last one, saw the same process: 30 checks, with a 2 second wait before each,
 # take at least a minute.
 BACKEND_STABLE_CHECKS=30
+
+# The first platform (lacylights-rpi) release that can update itself
+PLATFORM_MIN_VERSION="0.2.23"
 
 # Distribution server configuration
 DIST_BASE_URL="https://dist.lacylights.com/releases"
@@ -217,6 +221,7 @@ get_dist_component() {
     case "$repo" in
         lacylights-go) echo "go" ;;
         lacylights-fe) echo "fe-server" ;;  # RPi uses server build with pre-built .next
+        lacylights-rpi) echo "rpi" ;;
         *) echo "" ;;
     esac
 }
@@ -324,11 +329,12 @@ list_available_versions() {
             return
         fi
 
-        # Extract versions from the versions.json array
-        # Format: [{"version": "0.8.12", "isPrerelease": false, ...}, ...]
+        # Extract versions from versions.json
+        # go, fe-server: [{"version": "0.8.12", "isPrerelease": false, ...}, ...]
+        # rpi: {"component": "rpi", ..., "versions": [the same entries]}
         # Returns versions prefixed with 'v' for consistency
         local versions
-        versions=$(jq -r '.[] | "v" + .version' "$response_file" 2>/dev/null)
+        versions=$(jq -r 'if type == "array" then . else .versions end | .[] | "v" + .version' "$response_file" 2>/dev/null)
         rm -f "$response_file"
 
         if [ -n "$versions" ]; then
@@ -352,6 +358,34 @@ list_available_versions() {
             echo "[]"
         fi
     fi
+}
+
+# Read version lines (vX.Y.Z) and keep the platform releases that can be
+# installed from the update page. Prints "[]" when none are left.
+filter_platform_versions() {
+    local line major minor patch min_major min_minor min_patch found=false
+    IFS=. read -r min_major min_minor min_patch <<< "$PLATFORM_MIN_VERSION"
+    while IFS= read -r line; do
+        [[ "$line" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+) ]] || continue
+        major="${BASH_REMATCH[1]}"
+        minor="${BASH_REMATCH[2]}"
+        patch="${BASH_REMATCH[3]}"
+        if ((major > min_major ||
+            (major == min_major && (minor > min_minor ||
+                (minor == min_minor && patch >= min_patch))))); then
+            echo "$line"
+            found=true
+        fi
+    done
+    [ "$found" = true ] || echo "[]"
+}
+
+# The platform update needs root
+is_root() { [ "$(id -u)" -eq 0 ]; }
+
+# The platform updater that sits next to this script
+platform_script() {
+    echo "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/update-platform.sh"
 }
 
 # Save the backend binary before a go update replaces it.
@@ -708,9 +742,11 @@ get_all_versions() {
     # Read versions from actual deployment directories, not repos/
     local fe_installed=$(get_installed_version "$LACYLIGHTS_ROOT/frontend-src")
     local go_installed=$(get_installed_version "$LACYLIGHTS_ROOT/backend")
+    local rpi_installed=$(get_installed_version "$LACYLIGHTS_ROOT/platform")
 
     local fe_latest=$(get_latest_release_version "lacylights-fe")
     local go_latest=$(get_latest_release_version "lacylights-go")
+    local rpi_latest=$(get_latest_release_version "lacylights-rpi")
 
     if [ "$output_format" = "json" ]; then
         cat <<EOF
@@ -722,12 +758,17 @@ get_all_versions() {
   "lacylights-go": {
     "installed": "$go_installed",
     "latest": "$go_latest"
+  },
+  "lacylights-rpi": {
+    "installed": "$rpi_installed",
+    "latest": "$rpi_latest"
   }
 }
 EOF
     else
         echo "lacylights-fe: $fe_installed (latest: $fe_latest)"
         echo "lacylights-go: $go_installed (latest: $go_latest)"
+        echo "lacylights-rpi: $rpi_installed (latest: $rpi_latest)"
     fi
 }
 
@@ -738,12 +779,24 @@ update_repo() {
     # The binary saved by this run, for the go rollback (empty: none saved)
     local backend_prev=""
 
+    # The platform has its own updater: none of the steps below apply to it
+    if [ "$repo_name" = "lacylights-rpi" ]; then
+        local script
+        script=$(platform_script)
+        if [ ! -x "$script" ]; then
+            print_error "Platform updater not found: $script"
+            return 1
+        fi
+        "$script" "$target_version"
+        return
+    fi
+
     # Validate repo_name against whitelist
     case "$repo_name" in
         "lacylights-fe"|"lacylights-go")
             ;;
         *)
-            print_error "Invalid repository name: $repo_name. Must be one of: lacylights-fe, lacylights-go"
+            print_error "Invalid repository name: $repo_name. Must be one of: lacylights-fe, lacylights-go, lacylights-rpi"
             return 1
             ;;
     esac
@@ -868,7 +921,7 @@ update_repo() {
             has_platforms=true
         fi
     elif command_exists python3; then
-        if python3 -c "import json; f=open('$metadata_file'); d=json.load(f); exit(0 if 'platforms' in d else 1)" 2>/dev/null; then
+        if python3 -I -c "import json; f=open('$metadata_file'); d=json.load(f); exit(0 if 'platforms' in d else 1)" 2>/dev/null; then
             has_platforms=true
         fi
     fi
@@ -881,7 +934,7 @@ update_repo() {
             expected_sha256=$(jq -r '.sha256 // empty' "$metadata_file")
         elif command_exists python3; then
             local python_result
-            python_result=$(python3 -c "
+            python_result=$(python3 -I -c "
 import json
 with open('$metadata_file') as f:
     d = json.load(f)
@@ -918,7 +971,7 @@ print(d.get('url', '') + '|' + d.get('sha256', ''))
         # Fallback to Python if jq is not available
         # Single invocation to get both URL and SHA256 with proper error handling
         local python_result
-        python_result=$(python3 -c "
+        python_result=$(python3 -I -c "
 import json, sys
 try:
     with open('$metadata_file') as f:
@@ -1473,7 +1526,11 @@ main() {
                 print_error "Usage: $0 available <repo-name>"
                 exit 1
             fi
-            list_available_versions "$repo_name"
+            if [ "$repo_name" = "lacylights-rpi" ]; then
+                list_available_versions "$repo_name" | filter_platform_versions
+            else
+                list_available_versions "$repo_name"
+            fi
             ;;
 
         update)
@@ -1501,7 +1558,15 @@ main() {
 
             local failed=0
 
-            for repo in lacylights-fe lacylights-go; do
+            for repo in lacylights-fe lacylights-rpi lacylights-go; do
+                if [ "$repo" = "lacylights-rpi" ] && [ ! -x "$(platform_script)" ]; then
+                    print_warning "Platform updater not installed, skipping lacylights-rpi"
+                    continue
+                fi
+                if [ "$repo" = "lacylights-rpi" ] && ! is_root; then
+                    print_warning "Not running as root, skipping lacylights-rpi (use sudo)"
+                    continue
+                fi
                 if ! update_repo "$repo" "latest"; then
                     failed=1
                 fi
@@ -1528,7 +1593,8 @@ Commands:
   available <repo>           List available versions for a repository
 
   update <repo> [version]    Update a repository to specific version
-                             repo: lacylights-fe or lacylights-go
+                             repo: lacylights-fe, lacylights-go or lacylights-rpi
+                             (lacylights-rpi needs root: use sudo)
                              version: version tag (e.g., v1.2.3) or 'latest' (default)
 
   update-all                 Update all repositories to latest versions
