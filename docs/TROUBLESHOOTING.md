@@ -777,6 +777,22 @@ default of 1 MB, so nginx rejects larger projects before the backend sees them.
 Updating the frontend or backend does not change the nginx config.
 
 **Solution:**
+Run a platform update, which installs the current nginx config: choose
+**lacylights-rpi** on the update page, or run this on the Pi:
+
+```bash
+sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi
+```
+
+A Pi that has never had a platform update takes the first one from the update
+page only: see
+[Pis without the platform updater](UPDATING.md#pis-without-the-platform-updater).
+A platform update keeps a file that was
+[edited by hand](#nginx-config-was-edited-by-hand-and-was-not-updated).
+
+**Alternative: edit the file by hand.** The file then counts as edited by hand:
+later platform updates keep it, so it misses later nginx fixes.
+
 Make sure `location /graphql` in `/etc/nginx/sites-available/lacylights` has these lines
 (add any that are missing), then test and reload nginx:
 
@@ -804,9 +820,6 @@ and importing again creates a duplicate.
 If the Pi uses the captive-portal config (`/etc/nginx/sites-available/lacylights-captive`),
 add `client_max_body_size 100m;` to its `location /graphql` block too.
 
-A platform update (`lacylights-rpi` on the update page, or
-`sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi`) installs the
-current config when your file was not edited by hand.
 Re-running `sudo ./setup/06-nginx-setup.sh` from an up-to-date `~/lacylights-setup`
 installs the whole fixed config instead, but replaces any other local edits to that file.
 

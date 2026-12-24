@@ -337,7 +337,7 @@ roll_back_nginx() {
     # "nginx -t" reads only the enabled sites: it does not check the captive
     # site unless that one is enabled.
     if test_nginx && reload_nginx; then
-        say "the nginx config is loaded again"
+        say "the nginx config passes its test again"
     else
         error "nginx did not accept the config after the rollback; check: sudo nginx -t"
     fi

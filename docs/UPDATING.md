@@ -55,6 +55,13 @@ cat /opt/lacylights/platform/.lacylights-version                            # in
 
 `update-repos.sh update-all` also updates the platform; run it with `sudo`.
 
+### Pis without the platform updater
+
+A Pi set up before platform updates existed has no platform updater yet, and
+`update-repos.sh update lacylights-rpi` fails there with "Invalid repository
+name". Start its first platform update from the update page, after updating the
+backend. The shell commands above work from then on.
+
 ## Application Updates
 
 ### Updating LacyLights Code

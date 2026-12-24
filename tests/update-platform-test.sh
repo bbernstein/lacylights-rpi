@@ -597,6 +597,17 @@ assert_installed
 assert_eq "new main site" "$(content "$NGINX/sites-available/lacylights")" "site is replaced"
 assert_lacks "$(content "$STATE/calls.log")" "reload" "a stopped nginx is not reloaded"
 
+new_case nginx_inactive_rollback
+touch "$STATE/nginx-inactive"
+echo "BROKEN" > "$PKG/config/nginx/sites-available/lacylights"
+publish 0.2.24
+run_update
+assert_eq 1 "$RC" "update fails"
+assert_eq "old main site" "$(content "$NGINX/sites-available/lacylights")" "main site is restored"
+assert_has "$OUT" "the nginx config passes its test again" "says only that the test passes"
+assert_lacks "$OUT" "loaded" "does not claim a stopped nginx loaded it"
+assert_lacks "$(content "$STATE/calls.log")" "reload" "a stopped nginx is not reloaded"
+
 # Both sites are being replaced; a failure must put both back.
 for failure in test_fails_after_change reload_fails second_site_install_fails; do
     new_case "$failure"
