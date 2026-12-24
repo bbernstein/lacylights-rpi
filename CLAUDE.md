@@ -159,7 +159,7 @@ sudo journalctl -u lacylights -f   # Follow logs
 - **When an nginx site file changes** (`nginx/lacylights`, `config/nginx/sites-available/lacylights`, `nginx/sites-available/lacylights-captive`), add its new SHA-256 to `config/nginx/shipped.sha256` and keep the old lines. A Pi's file is replaced only when its hash is listed. `tests/nginx-config-test.sh` checks this.
 - The line `# supports: lacylights-rpi` in `run-update.sh` is read by the backend; do not change it.
 - Releases must hold the files that `validate_package` requires, including the `nginx/` folder.
-- The installed version is recorded by the updater, and by `setup/06-nginx-setup.sh` and `scripts/deploy.sh` only when the Pi holds every file an update would install from that checkout (`update-platform.sh list-files` and `record-version`). Otherwise they remove the record. What an update installs is listed once, in the arrays at the top of `update-platform.sh`.
+- The installed version is recorded by the updater, and by `setup/06-nginx-setup.sh` and `scripts/deploy.sh` only when the Pi holds every file an update would install from that checkout (`update-platform.sh list-files` and `record-version`). Otherwise, or when that fails, they remove the record and carry on. What an update installs is listed once, in the arrays at the top of `update-platform.sh`.
 
 ## Testing Guidelines
 

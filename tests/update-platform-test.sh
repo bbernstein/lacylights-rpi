@@ -1196,7 +1196,190 @@ echo "v0.2.30" > "$PLATFORM/.lacylights-version"
 setup06
 assert_not_recorded "a newer record does not survive an older checkout"
 
-# --- deploy.sh ---
+# Recording is best effort: setup/06 has stopped nginx by then and must start it
+assert_setup06_finished() {
+    assert_eq 0 "$RC" "setup/06 finishes ($OUT)"
+    assert_has "$(content "$STATE/calls.log")" "systemctl start nginx" "nginx is started"
+}
+
+new_case setup06_while_an_update_holds_the_lock
+checkout
+install_checkout
+exec 8> "$PLATFORM/.lock"
+in_pi flock -n 8
+setup06
+exec 8>&-
+assert_setup06_finished
+assert_not_recorded "no record is left"
+assert_has "$OUT" "Could not record the platform version" "and it says so"
+
+new_case setup06_when_the_record_cannot_be_written
+checkout
+install_checkout
+echo "v0.2.30" > "$PLATFORM/.lacylights-version"
+echo "/..lacylights-version." > "$STATE/chown-fails"
+setup06
+assert_setup06_finished
+assert_not_recorded "the old record is removed"
+
+new_case setup06_when_nothing_can_be_removed
+checkout
+install_checkout
+# "rm -f" fails on a folder
+mkdir "$PLATFORM/nginx-change"
+rm "$PLATFORM/.lacylights-version"
+mkdir -p "$PLATFORM/.lacylights-version/x"
+exec 8> "$PLATFORM/.lock"
+in_pi flock -n 8
+setup06
+exec 8>&-
+assert_setup06_finished
+assert_has "$OUT" "Could not remove the record of an unfinished nginx change" "says so for the change"
+assert_has "$OUT" "Could not remove the old platform version record" "and for the version"
+
+new_case setup06_records_after_nginx_runs
+checkout
+install_checkout
+setup06
+assert_eq "systemctl version " \
+    "$(grep -oE '^systemctl start nginx|^chown .*\.lacylights-version\.' "$STATE/calls.log" |
+        sed -e 's/^systemctl.*/systemctl/' -e 's/^chown.*/version/' | tr '\n' ' ')" \
+    "the version is written after nginx was started"
+
+# --- deploy.sh, run as a whole ---
+
+# deploy_setup: the checkout next to empty go and fe repositories, and stubs
+# for everything deploy.sh runs. Over "ssh" only the platform record commands
+# are carried out, on the fake Pi; everything is noted in deploy.log.
+deploy_setup() {
+    checkout
+    cp -R "$REPO_ROOT/systemd" "$CASE/repo/"
+    mkdir -p "$CASE/lacylights-go" "$CASE/lacylights-fe" "$CASE/deploy-bin"
+    local name
+    for name in ping rsync npm git sleep; do
+        printf '#!/bin/sh\nexit 0\n' > "$CASE/deploy-bin/$name"
+    done
+    printf '#!/bin/sh\necho Query\n' > "$CASE/deploy-bin/curl"
+    cat > "$CASE/deploy-bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+while [ "$1" = "-o" ]; do shift 2; done
+shift
+command="$*"
+echo "ssh $command" >> "$STUB_STATE/deploy.log"
+case "$command" in
+    *"rm -f /opt/lacylights/platform/"*)
+        [ ! -e "$STUB_STATE/remove-fails" ] || exit 255
+        ;;
+    *"update-platform.sh record-version"*) ;;
+    hostname)
+        echo pi
+        exit 0
+        ;;
+    *"nginx -t")
+        [ ! -e "$STUB_STATE/nginx-broken" ]
+        exit
+        ;;
+    *)
+        cat >/dev/null
+        exit 0
+        ;;
+esac
+PATH="$FAKE_PI_PATH" exec /bin/sh -c "${command//\/opt\/lacylights/$FAKE_PI}"
+STUB
+    chmod +x "$CASE/deploy-bin"/*
+}
+
+# deploy [args]: run deploy.sh; sets RC and OUT.
+# SC2031: PATH is only read here
+# shellcheck disable=SC2031
+deploy() {
+    RC=0
+    : > "$STATE/deploy.log"
+    OUT=$(STUB_STATE="$STATE" FAKE_PI="$PI" FAKE_PI_PATH="$CASE/stubs:$BIN:$TOOLS" \
+        PI_HOST=pi@pi.invalid PATH="$CASE/deploy-bin:$PATH" \
+        "$BASH" "$CASE/repo/scripts/deploy.sh" --skip-local-build "$@" </dev/null 2>&1) || RC=$?
+}
+
+assert_deploy_finished() {
+    assert_eq 0 "$RC" "deploy.sh finishes ($OUT)"
+    assert_has "$OUT" "Services restarted successfully" "the services are restarted"
+    assert_has "$OUT" "Deployment Complete" "and the later steps run"
+}
+records() { grep -c 'record-version' "$STATE/deploy.log" || true; }
+
+new_case deploy_records_once
+deploy_setup
+install_checkout
+for only in "" --backend-only --frontend-only; do
+    rm -f "${PLATFORM:?}/.lacylights-version"
+    # shellcheck disable=SC2086
+    deploy $only
+    assert_deploy_finished
+    assert_eq 1 "$(records)" "records once (${only:-everything})"
+    assert_eq "v$(content "$CASE/repo/VERSION")" "$(content "$PLATFORM/.lacylights-version")" \
+        "the version is recorded"
+done
+
+new_case deploy_frontend_only_from_the_same_version
+deploy_setup
+install_checkout
+version="v$(content "$CASE/repo/VERSION")"
+echo "$version" > "$PLATFORM/.lacylights-version"
+deploy --frontend-only
+assert_deploy_finished
+assert_eq "$version" "$(content "$PLATFORM/.lacylights-version")" "the record is kept"
+
+new_case deploy_frontend_only_from_an_older_checkout
+deploy_setup
+install_checkout
+echo "# newer" >> "$SCRIPTS/update-repos.sh"
+echo "v9.0.0" > "$PLATFORM/.lacylights-version"
+deploy --frontend-only
+assert_deploy_finished
+assert_not_recorded "the newer record is removed"
+
+new_case deploy_to_a_pi_without_the_updater
+deploy_setup
+install_checkout
+rm "${SCRIPTS:?}/update-platform.sh"
+echo "v0.2.23" > "$PLATFORM/.lacylights-version"
+deploy --frontend-only
+assert_deploy_finished
+assert_not_recorded "the record is removed"
+assert_has "$OUT" "could not be recorded" "and it says so"
+
+new_case deploy_while_an_update_holds_the_lock
+deploy_setup
+install_checkout
+echo "v0.2.23" > "$PLATFORM/.lacylights-version"
+exec 8> "$PLATFORM/.lock"
+in_pi flock -n 8
+deploy
+exec 8>&-
+assert_deploy_finished
+assert_not_recorded "the record is removed"
+
+new_case deploy_when_nothing_can_be_removed
+deploy_setup
+install_checkout
+rm "${SCRIPTS:?}/update-platform.sh"
+touch "$STATE/remove-fails"
+deploy
+assert_deploy_finished
+assert_has "$OUT" "could not remove the record of an unfinished nginx change" "says so for the change"
+assert_has "$OUT" "could not remove the recorded platform version" "and for the version"
+
+new_case deploy_with_a_rejected_nginx_config
+deploy_setup
+install_checkout
+echo "v0.2.23" > "$PLATFORM/.lacylights-version"
+touch "$STATE/nginx-broken"
+deploy --frontend-only
+assert_deploy_finished
+assert_not_recorded "the record is removed"
+assert_eq 0 "$(records)" "and nothing is compared"
+
+# --- deploy.sh, single functions ---
 
 # deploy_record <true|false> <VERSION content>: run deploy.sh's
 # record_platform_version with ssh replaced by a local shell on the fake Pi.
@@ -1271,6 +1454,13 @@ rm "$CASE/repo/scripts/self-update.sh"
 echo "v0.2.23" > "$PLATFORM/.lacylights-version"
 deploy_check true
 assert_not_recorded "an incomplete checkout records nothing"
+# The check on the Pi does not rely on the caller: no list, no record
+for list in "" $'\n'; do
+    echo "v0.2.23" > "$PLATFORM/.lacylights-version"
+    in_pi bash "$CASE/repo/scripts/update-platform.sh" record-version v0.2.23 >/dev/null <<<"$list" ||
+        fail "record-version runs"
+    assert_not_recorded "an empty list records nothing"
+done
 
 # The list that setup/06 and deploy.sh compare is what an update installs
 new_case file_list_matches_an_update
@@ -1303,7 +1493,7 @@ assert_installed
 assert_eq "" "$(cd "$REPO_ROOT/scripts" && grep -n 'python3 -c' update-platform.sh update-repos.sh \
     update-repos-wrapper.sh self-update.sh run-update.sh)" "every python3 call is isolated"
 
-if grep -qE '^ +record_platform_version$' "$REPO_ROOT/scripts/deploy.sh"; then
+if grep -qx 'record_platform_version' "$REPO_ROOT/scripts/deploy.sh"; then
     pass "deploy.sh calls record_platform_version"
 else
     fail "deploy.sh calls record_platform_version"

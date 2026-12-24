@@ -496,24 +496,29 @@ fi
 # A platform update that was cut off left a record of its nginx change. This
 # run has installed and loaded its own config, so that record is out of date.
 settle_nginx_change() {
-    ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/nginx-change"
+    ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/nginx-change" ||
+        print_warning "could not remove the record of an unfinished nginx change"
 }
 
 # Record the platform version this checkout comes from, but only when the Pi
 # now holds everything a platform update would install from it. This script
-# does not install all of that, so the Pi is asked. Without a record, the next
-# update installs everything.
+# does not install all of that, so the Pi is asked. Best effort: it never stops
+# the deployment, and without a record the next update installs everything.
 record_platform_version() {
     local version files
     if [ "$NGINX_DEPLOYED" != true ]; then
-        ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/.lacylights-version"
-        print_warning "nginx was not updated, so the platform version is not recorded; a platform update installs it"
+        print_warning "nginx was not updated, so the platform version is not recorded"
+    elif version=$(cat "$LOCAL_DIR/VERSION") &&
+        files=$("$LOCAL_DIR/scripts/update-platform.sh" list-files "$LOCAL_DIR") &&
+        printf '%s\n' "$files" |
+        ssh "$PI_HOST" "sudo /opt/lacylights/scripts/update-platform.sh record-version v${version#v}"; then
         return 0
+    else
+        print_warning "the platform version could not be recorded"
     fi
-    version=$(cat "$LOCAL_DIR/VERSION")
-    files=$("$LOCAL_DIR/scripts/update-platform.sh" list-files "$LOCAL_DIR") || files=""
-    printf '%s\n' "$files" |
-        ssh "$PI_HOST" "sudo /opt/lacylights/scripts/update-platform.sh record-version v${version#v}"
+    ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/.lacylights-version" ||
+        print_warning "could not remove the recorded platform version"
+    print_info "A platform update installs everything and records it"
 }
 
 # Deploy system configuration files (nginx and frontend service)
@@ -634,9 +639,10 @@ if [ "$DEPLOY_BACKEND" = true ]; then
     ssh "$PI_HOST" "sudo chmod +x $CHMOD_TARGETS && sudo chown lacylights:lacylights /opt/lacylights/scripts/*"
 
     print_success "Update scripts deployed"
-
-    record_platform_version
 fi
+
+# After the scripts, and also with --frontend-only: the nginx step above always runs
+record_platform_version
 
 # Setup version management directories
 print_header "Setting Up Version Management"

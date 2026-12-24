@@ -31,7 +31,7 @@ packages.
 only when the Pi then holds every script and nginx site that a platform update
 would install from that checkout. Otherwise they remove the record and name the
 files that differ; the update page shows the version as unknown, and a platform
-update installs the rest.
+update installs the rest. A failure to record does not stop either script.
 
 From a shell on the Pi:
 
