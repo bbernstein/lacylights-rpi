@@ -27,6 +27,12 @@ What a platform update does:
 It does not change systemd units, sudoers, polkit, NetworkManager files or OS
 packages.
 
+`setup/06-nginx-setup.sh` and `scripts/deploy.sh` record the platform version
+only when the Pi then holds every script and nginx site that a platform update
+would install from that checkout. Otherwise they remove the record and name the
+files that differ; the update page shows the version as unknown, and a platform
+update installs the rest.
+
 From a shell on the Pi:
 
 ```bash

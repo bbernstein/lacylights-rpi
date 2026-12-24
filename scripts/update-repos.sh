@@ -921,7 +921,7 @@ update_repo() {
             has_platforms=true
         fi
     elif command_exists python3; then
-        if python3 -c "import json; f=open('$metadata_file'); d=json.load(f); exit(0 if 'platforms' in d else 1)" 2>/dev/null; then
+        if python3 -I -c "import json; f=open('$metadata_file'); d=json.load(f); exit(0 if 'platforms' in d else 1)" 2>/dev/null; then
             has_platforms=true
         fi
     fi
@@ -934,7 +934,7 @@ update_repo() {
             expected_sha256=$(jq -r '.sha256 // empty' "$metadata_file")
         elif command_exists python3; then
             local python_result
-            python_result=$(python3 -c "
+            python_result=$(python3 -I -c "
 import json
 with open('$metadata_file') as f:
     d = json.load(f)
@@ -971,7 +971,7 @@ print(d.get('url', '') + '|' + d.get('sha256', ''))
         # Fallback to Python if jq is not available
         # Single invocation to get both URL and SHA256 with proper error handling
         local python_result
-        python_result=$(python3 -c "
+        python_result=$(python3 -I -c "
 import json, sys
 try:
     with open('$metadata_file') as f:

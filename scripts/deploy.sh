@@ -499,18 +499,21 @@ settle_nginx_change() {
     ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/nginx-change"
 }
 
-# Record the platform version this checkout comes from, but only when this run
-# also installed its nginx config (NGINX_DEPLOYED).
+# Record the platform version this checkout comes from, but only when the Pi
+# now holds everything a platform update would install from it. This script
+# does not install all of that, so the Pi is asked. Without a record, the next
+# update installs everything.
 record_platform_version() {
-    local version
+    local version files
     if [ "$NGINX_DEPLOYED" != true ]; then
-        print_warning "nginx was not updated, so the platform version was not recorded"
+        ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/.lacylights-version"
+        print_warning "nginx was not updated, so the platform version is not recorded; a platform update installs it"
         return 0
     fi
     version=$(cat "$LOCAL_DIR/VERSION")
-    version="v${version#v}"
-    print_info "Setting platform version to $version"
-    echo "$version" | ssh "$PI_HOST" "sudo mkdir -p /opt/lacylights/platform && sudo tee /opt/lacylights/platform/.lacylights-version > /dev/null"
+    files=$("$LOCAL_DIR/scripts/update-platform.sh" list-files "$LOCAL_DIR") || files=""
+    printf '%s\n' "$files" |
+        ssh "$PI_HOST" "sudo /opt/lacylights/scripts/update-platform.sh record-version v${version#v}"
 }
 
 # Deploy system configuration files (nginx and frontend service)

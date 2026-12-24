@@ -108,12 +108,15 @@ else
     exit 1
 fi
 
-# The platform (this repo's scripts and nginx config) is now installed
 PLATFORM_VERSION=$(cat "$REPO_DIR/VERSION")
 sudo mkdir -p /opt/lacylights/platform
 # An unfinished platform update is out of date: this config replaced its change
 sudo rm -f /opt/lacylights/platform/nginx-change
-echo "v${PLATFORM_VERSION#v}" | sudo tee /opt/lacylights/platform/.lacylights-version > /dev/null
+# Records the version only when everything an update installs is in place, so
+# that running this alone on an older Pi does not hide the rest from an update
+PLATFORM_FILES=$(bash "$REPO_DIR/scripts/update-platform.sh" list-files "$REPO_DIR") || PLATFORM_FILES=""
+printf '%s\n' "$PLATFORM_FILES" |
+    sudo bash "$REPO_DIR/scripts/update-platform.sh" record-version "v${PLATFORM_VERSION#v}"
 
 # Enable and start nginx
 print_info "Enabling and starting nginx..."

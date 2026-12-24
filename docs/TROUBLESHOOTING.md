@@ -41,7 +41,10 @@ LacyLights shipped. Everything else was updated. To move to the current config:
 3. Save the new file as `/etc/nginx/sites-available/lacylights` (with
    `sudo`), then check and load it:
    `sudo nginx -t && sudo systemctl reload nginx`
-4. Update again to clear the note.
+4. Update again to clear the note. The update page offers no update to the
+   version that is already installed, so run it on the Pi:
+   `sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi`
+   (**Update All** also does it, when another component has an update).
 
 If you need to keep your changes, keep your file and copy over only what you
 want from the new one. Later platform updates will keep leaving it alone.
@@ -51,8 +54,8 @@ The captive portal file (`lacylights-captive`) is treated the same way.
 ### "nginx config test already fails" or nginx is missing
 
 Fix nginx first (`sudo nginx -t` shows the problem), then update again. While
-the update page shows a note, an update to the installed version runs again, so
-it applies the new nginx config and clears the note:
+an update has left a note, an update to the installed version runs again, so it
+applies the new nginx config and clears the note:
 
 ```bash
 sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi
@@ -788,10 +791,11 @@ and importing again creates a duplicate.
 If the Pi uses the captive-portal config (`/etc/nginx/sites-available/lacylights-captive`),
 add `client_max_body_size 100m;` to its `location /graphql` block too.
 
+A platform update (`lacylights-rpi` on the update page, or
+`sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi`) installs the
+current config when your file was not edited by hand.
 Re-running `sudo ./setup/06-nginx-setup.sh` from an up-to-date `~/lacylights-setup`
 installs the whole fixed config instead, but replaces any other local edits to that file.
-In-app updates do not change nginx config yet
-([#85](https://github.com/bbernstein/lacylights-rpi/issues/85)).
 
 ## Getting More Help
 

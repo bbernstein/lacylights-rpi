@@ -4,6 +4,9 @@
 # from a release on the distribution server.
 #
 # Usage: update-platform.sh [version|latest]    (needs root)
+# For setup/06-nginx-setup.sh and scripts/deploy.sh:
+#   update-platform.sh list-files <checkout>     "<SHA-256>  <installed path>"
+#   update-platform.sh record-version <version>  (needs root, reads that list)
 #
 # Nothing installed is touched until the download has passed its checksum and
 # every file in it has been checked. An nginx file that was edited by hand is
@@ -39,6 +42,13 @@ STATE_PATTERN='^[0-9]{8}_[0-9]{6}( (lacylights|lacylights-captive)=[0-9a-f]{64})
 VERSION_PATTERN='^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$'
 SUPPORT_MARKER="# supports: lacylights-rpi"
 EDITED_NOTICE="nginx config was edited by hand and was not updated; see docs/TROUBLESHOOTING.md"
+
+# What an update installs
+NGINX_SITES=(lacylights lacylights-captive)
+CORE_SCRIPTS=(update-platform.sh update-repos.sh update-repos-wrapper.sh self-update.sh)
+# Replaced only where the Pi already has them
+OPTIONAL_SCRIPTS=(wifi-mode-check.sh gpio-button-monitor.sh)
+LAST_SCRIPT=run-update.sh # installed last: it holds the support marker
 
 # Set by main and the functions it calls
 WORK_DIR=""
@@ -79,7 +89,8 @@ json_field() {
     if command -v jq >/dev/null 2>&1; then
         jq -r --arg key "$2" '.[$key] // empty' "$1"
     else
-        python3 -c 'import json, sys
+        # -I: nothing is imported from the current folder
+        python3 -I -c 'import json, sys
 with open(sys.argv[1]) as f:
     value = json.load(f).get(sys.argv[2])
 if value is not None:
@@ -373,7 +384,7 @@ update_nginx() {
         return 0
     fi
 
-    for name in lacylights lacylights-captive; do
+    for name in "${NGINX_SITES[@]}"; do
         source=$(nginx_source "$pkg" "$name")
         dest="$NGINX_DIR/sites-available/$name"
         [ -f "$source" ] || continue
@@ -442,19 +453,20 @@ update_nginx() {
     rm -f "$STATE_FILE"
 }
 
-# install_scripts <pkgdir>: install the scripts, all or none. run-update.sh is
-# last because it holds the support marker.
+# install_scripts <pkgdir>: install the scripts. When one fails, those already
+# replaced are put back. A run that is cut off here can leave a mix of old and
+# new scripts, which the next update replaces: the version is not recorded yet.
 install_scripts() {
     local pkg="$1" name done_name previous="$WORK_DIR/previous"
-    local names=(update-platform.sh update-repos.sh update-repos-wrapper.sh self-update.sh)
+    local names=("${CORE_SCRIPTS[@]}")
     local installed=() lost=()
 
-    for name in wifi-mode-check.sh gpio-button-monitor.sh; do
+    for name in "${OPTIONAL_SCRIPTS[@]}"; do
         if [ -f "$SCRIPTS_DIR/$name" ] && [ -f "$pkg/scripts/$name" ]; then
             names+=("$name")
         fi
     done
-    names+=(run-update.sh)
+    names+=("$LAST_SCRIPT")
 
     mkdir -p "$previous" "$SCRIPTS_DIR" || return 1
     for name in "${names[@]}"; do
@@ -507,9 +519,92 @@ write_notice() {
     fi
 }
 
+# is_optional <installed path>: a file that not every Pi has
+is_optional() {
+    case " lacylights-captive ${OPTIONAL_SCRIPTS[*]} " in
+        *" ${1##*/} "*) return 0 ;;
+    esac
+    return 1
+}
+
+# list_file <file in the checkout> <installed path>
+list_file() {
+    local sum
+    if [ ! -f "$1" ]; then
+        is_optional "$2" && return 0
+        error "$1 is missing"
+        return 1
+    fi
+    sum=$(sha256_of "$1") || return 1
+    echo "$sum  $2"
+}
+
+# list_platform_files <checkout>: every file an update would install from it
+list_platform_files() {
+    local name
+    for name in "${NGINX_SITES[@]}"; do
+        list_file "$(nginx_source "$1" "$name")" "$NGINX_DIR/sites-available/$name" || return 1
+    done
+    for name in "${CORE_SCRIPTS[@]}" "${OPTIONAL_SCRIPTS[@]}" "$LAST_SCRIPT"; do
+        list_file "$1/scripts/$name" "$SCRIPTS_DIR/$name" || return 1
+    done
+}
+
+# record_version <version>: the list on stdin says what a checkout would
+# install. The version is recorded only when the Pi holds all of it. Otherwise
+# the record is removed, so that the next update installs everything.
+record_version() {
+    local sum path listed=0
+    local differing=()
+
+    if ! require_root; then
+        error "record-version must run as root (use sudo)"
+        return 1
+    fi
+    if [[ ! "$1" =~ $VERSION_PATTERN ]]; then
+        error "invalid version: $1"
+        return 1
+    fi
+    umask 022
+    mkdir -p "$PLATFORM_DIR" || return 1
+    take_lock || return 1
+
+    while read -r sum path; do
+        [ -n "$path" ] || continue
+        listed=$((listed + 1))
+        if [ ! -e "$path" ] && [ ! -L "$path" ] && is_optional "$path"; then
+            continue
+        fi
+        if [ -f "$path" ] && [ "$(sha256_of "$path")" = "$sum" ]; then
+            continue
+        fi
+        differing+=("$path")
+    done
+
+    if [ "$listed" -gt 0 ] && [ "${#differing[@]}" -eq 0 ]; then
+        write_state "$VERSION_FILE" "v${1#v}" || return 1
+        say "platform version v${1#v} recorded"
+    else
+        rm -f "$VERSION_FILE" || return 1
+        say "WARNING: platform version not recorded. Different from this checkout:"
+        say "  ${differing[*]:-(no file list)}"
+        say "a platform update installs the rest"
+    fi
+}
+
 main() {
     local requested="${1:-latest}"
 
+    case "$requested" in
+        list-files)
+            list_platform_files "${2:-}"
+            return
+            ;;
+        record-version)
+            record_version "${2:-}"
+            return
+            ;;
+    esac
     if ! require_root; then
         error "update-platform.sh must run as root (use sudo)"
         return 1

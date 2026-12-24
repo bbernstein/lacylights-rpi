@@ -1077,6 +1077,32 @@ RC=0
 repos main update lacylights-rpi >/dev/null 2>&1 || RC=$?
 assert_eq 1 "$RC" "updating the platform without update-platform.sh fails"
 
+# --- Who records the version ---
+
+# checkout: this repository as a checkout of the fake Pi's installer, with
+# update-platform.sh pointed at that Pi
+checkout() {
+    mkdir -p "$CASE/repo/setup" "$CASE/stubs" "$NGINX/sites-enabled"
+    cp -R "$REPO_ROOT/scripts" "$REPO_ROOT/config" "$REPO_ROOT/nginx" "$REPO_ROOT/VERSION" "$CASE/repo/"
+    reroot "$CASE/repo/scripts/update-platform.sh"
+    printf '#!/bin/sh\nexec "$@"\n' > "$CASE/stubs/sudo"
+    chmod +x "$CASE/stubs/sudo"
+}
+
+# install_checkout: the Pi holds what every install has, as in the checkout
+install_checkout() {
+    local name
+    for name in "${SCRIPTS_ALWAYS[@]}"; do
+        cp "$CASE/repo/scripts/$name" "$SCRIPTS/$name"
+        chmod 755 "$SCRIPTS/$name"
+    done
+    cp "$CASE/repo/config/nginx/sites-available/lacylights" "$NGINX/sites-available/lacylights"
+}
+
+assert_not_recorded() {
+    assert_eq "<missing>" "$(content "$PLATFORM/.lacylights-version")" "$1"
+}
+
 # --- Fresh install: setup/04 ---
 
 new_case setup_permissions
@@ -1102,22 +1128,24 @@ assert_eq "<missing>" "$(content "$PLATFORM/.lacylights-version")" \
 
 # --- Fresh install: setup/06 ---
 
-# run_setup06 <VERSION content>: sets RC and OUT.
+# run_setup06 <VERSION content>: sets RC and OUT. The record is removed first.
 run_setup06() {
-    mkdir -p "$CASE/repo/setup" "$CASE/stubs" "$NGINX/sites-enabled"
-    cp -R "$REPO_ROOT/config" "$CASE/repo/"
     echo "$1" > "$CASE/repo/VERSION"
+    rm -f "${PLATFORM:?}/.lacylights-version"
+    setup06
+}
+# setup06: run it on the checkout and the Pi as they are
+setup06() {
     sed -e "s|/opt/lacylights|$PI|g" -e "s|/etc/nginx|$NGINX|g" \
         "$REPO_ROOT/setup/06-nginx-setup.sh" > "$CASE/repo/setup/06.sh"
-    printf '#!/bin/sh\nexec "$@"\n' > "$CASE/stubs/sudo"
-    chmod +x "$CASE/stubs/sudo"
-    rm -f "${PLATFORM:?}/.lacylights-version"
     RC=0
     OUT=$(STUB_STATE="$STATE" STUB_NGINX_DIR="$NGINX" PATH="$CASE/stubs:$BIN:$TOOLS" \
         bash "$CASE/repo/setup/06.sh" 2>&1) || RC=$?
 }
 
 new_case setup_nginx
+checkout
+install_checkout
 for written in 0.2.23 v0.2.23; do
     run_setup06 "$written"
     assert_eq 0 "$RC" "setup/06 succeeds ($OUT)"
@@ -1133,21 +1161,60 @@ assert_eq "kept" "$(content "$PLATFORM/nginx-change")" "but not when its config 
 assert_eq 1 "$RC" "setup/06 fails on a rejected config"
 assert_eq "<missing>" "$(content "$PLATFORM/.lacylights-version")" "no version is recorded then"
 
+new_case fresh_install_records_the_version
+checkout
+rm -r "$PI" "$NGINX/sites-available/lacylights"
+for name in useradd groupadd usermod getent id visudo; do
+    printf '#!/bin/sh\nexit 0\n' > "$CASE/stubs/$name"
+done
+chmod +x "$CASE/stubs"/*
+mkdir -p "$CASE/etc/sudoers.d"
+sed -e "s|/opt/lacylights|$PI|g" -e "s|/etc/sudoers.d|$CASE/etc/sudoers.d|g" \
+    -e "s|/home/lacylights|$CASE/home|g" \
+    "$REPO_ROOT/setup/04-permissions-setup.sh" > "$CASE/repo/setup/04.sh"
+STUB_STATE="$STATE" PATH="$CASE/stubs:$BIN:$TOOLS" bash "$CASE/repo/setup/04.sh" >/dev/null 2>&1 ||
+    fail "setup/04 runs"
+mkdir -p "$PLATFORM"
+run_setup06 0.2.23
+assert_eq 0 "$RC" "setup/06 succeeds ($OUT)"
+assert_eq "v0.2.23" "$(content "$PLATFORM/.lacylights-version")" \
+    "a fresh install records the version, with no optional file present"
+
+new_case setup06_alone_on_an_older_pi
+checkout
+setup06
+assert_eq 0 "$RC" "setup/06 succeeds ($OUT)"
+assert_not_recorded "the record is removed: the scripts are old"
+assert_has "$OUT" "$SCRIPTS/update-repos.sh" "the files that differ are named"
+assert_has "$OUT" "platform update installs the rest" "and what to do"
+
+new_case setup06_from_an_older_checkout
+checkout
+install_checkout
+echo "# newer" >> "$SCRIPTS/update-repos.sh"
+echo "v0.2.30" > "$PLATFORM/.lacylights-version"
+setup06
+assert_not_recorded "a newer record does not survive an older checkout"
+
 # --- deploy.sh ---
 
 # deploy_record <true|false> <VERSION content>: run deploy.sh's
 # record_platform_version with ssh replaced by a local shell on the fake Pi.
-# SC2329, SC2031: the replacements are called by the function under test, and
-# PATH is read, not lost.
-# shellcheck disable=SC2329,SC2031
+# The record is removed first; deploy_check leaves it.
 deploy_record() {
     echo "$2" > "$CASE/repo/VERSION"
     rm -f "${PLATFORM:?}/.lacylights-version"
+    deploy_check "$1"
+}
+# SC2329, SC2031: the replacements are called by the function under test, and
+# PATH is read, not lost.
+# shellcheck disable=SC2329,SC2031
+deploy_check() {
     OUT=$(
         eval "$(sed -n '/^record_platform_version() {/,/^}/p' "$REPO_ROOT/scripts/deploy.sh")"
         print_info() { echo "$1"; }
         print_warning() { echo "WARNING $1"; }
-        ssh() { PATH="$CASE/stubs:$PATH" sh -c "${2//\/opt\/lacylights/$PI}"; }
+        ssh() { STUB_STATE="$STATE" PATH="$CASE/stubs:$BIN:$TOOLS" /bin/sh -c "${2//\/opt\/lacylights/$PI}"; }
         # shellcheck disable=SC2034
         NGINX_DEPLOYED="$1" LOCAL_DIR="$CASE/repo" PI_HOST=pi.invalid
         record_platform_version 2>&1
@@ -1155,9 +1222,8 @@ deploy_record() {
 }
 
 new_case deploy_version
-mkdir -p "$CASE/repo" "$CASE/stubs"
-printf '#!/bin/sh\nexec "$@"\n' > "$CASE/stubs/sudo"
-chmod +x "$CASE/stubs/sudo"
+checkout
+install_checkout
 for written in 0.2.23 v0.2.23; do
     deploy_record true "$written"
     assert_eq "v0.2.23" "$(content "$PLATFORM/.lacylights-version")" "deploy records v0.2.23 for '$written'"
@@ -1178,6 +1244,65 @@ echo "kept" > "$PLATFORM/nginx-change"
 assert_eq "<missing>" "$(content "$PLATFORM/nginx-change")" "deploy drops an unfinished change it has replaced"
 assert_has "$(sed -n '/print_success "nginx reloaded"/,/else/p' "$REPO_ROOT/scripts/deploy.sh")" \
     "settle_nginx_change" "deploy.sh does so only after nginx passed and reloaded"
+new_case deploy_with_old_optional_files
+checkout
+for optional in "$NGINX/sites-available/lacylights-captive" "$SCRIPTS/wifi-mode-check.sh" \
+    "$SCRIPTS/gpio-button-monitor.sh"; do
+    install_checkout
+    rm -f "${NGINX:?}/sites-available/lacylights-captive" "${SCRIPTS:?}/wifi-mode-check.sh" \
+        "${SCRIPTS:?}/gpio-button-monitor.sh"
+    echo "old" > "$optional"
+    echo "v0.2.23" > "$PLATFORM/.lacylights-version"
+    deploy_check true
+    assert_not_recorded "not recorded with an old ${optional##*/}"
+    assert_has "$OUT" "$optional" "it is named"
+done
+cp "$CASE/repo/scripts/gpio-button-monitor.sh" "$SCRIPTS/gpio-button-monitor.sh"
+deploy_check true
+assert_eq "v$(content "$CASE/repo/VERSION")" "$(content "$PLATFORM/.lacylights-version")" \
+    "recorded once the optional files that are there match"
+deploy_check false
+assert_not_recorded "a failed nginx step removes an earlier record"
+
+new_case deploy_without_a_file_list
+checkout
+install_checkout
+rm "$CASE/repo/scripts/self-update.sh"
+echo "v0.2.23" > "$PLATFORM/.lacylights-version"
+deploy_check true
+assert_not_recorded "an incomplete checkout records nothing"
+
+# The list that setup/06 and deploy.sh compare is what an update installs
+new_case file_list_matches_an_update
+for name in wifi-mode-check.sh gpio-button-monitor.sh; do
+    printf '#!/bin/bash\n# old\n' > "$SCRIPTS/$name"
+done
+echo "old captive site" > "$NGINX/sites-available/lacylights-captive"
+BEFORE=$(snapshot)
+run_update
+assert_eq 0 "$RC" "the update succeeds ($OUT)"
+# "diff" exits with 1 because there are differences
+changed=$({ diff <(echo "$BEFORE") <(snapshot) || true; } | sed -n 's/^> [0-9]* [0-9a-f]* //p' |
+    grep -vE '/platform/|\.bak-' | sed "s|^|$CASE/|" | sort)
+listed=$(in_pi bash "$CASE/runner/update-platform.sh" list-files "$PKG" 2>&1)
+assert_eq "$changed" "$(echo "$listed" | awk '{print $2}' | sort)" "it lists every file an update replaced"
+wrong=$(echo "$listed" | while read -r sum path; do [ "$sum" = "$(sha_of "$path")" ] || echo "$path"; done)
+assert_eq "" "$wrong" "with the content that was installed"
+# deploy.sh installs nginx/lacylights, the updater the copy under config/
+assert_eq "$(sha_of "$REPO_ROOT/config/nginx/sites-available/lacylights")" \
+    "$(sha_of "$REPO_ROOT/nginx/lacylights")" "the two copies of the main site are the same"
+
+# A file next to the caller must not be imported by the metadata parsing
+new_case python_ignores_the_current_folder
+mkdir "$CASE/cwd"
+echo "raise SystemExit('planted module imported')" > "$CASE/cwd/json.py"
+pushd "$CASE/cwd" >/dev/null
+run_update
+popd >/dev/null
+assert_installed
+assert_eq "" "$(cd "$REPO_ROOT/scripts" && grep -n 'python3 -c' update-platform.sh update-repos.sh \
+    update-repos-wrapper.sh self-update.sh run-update.sh)" "every python3 call is isolated"
+
 if grep -qE '^ +record_platform_version$' "$REPO_ROOT/scripts/deploy.sh"; then
     pass "deploy.sh calls record_platform_version"
 else
