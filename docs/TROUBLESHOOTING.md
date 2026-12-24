@@ -23,6 +23,47 @@ ssh pi@lacylights.local '~/lacylights-setup/utils/view-logs.sh -n 100'
 ssh pi@lacylights.local '~/lacylights-setup/utils/view-logs.sh -e'
 ```
 
+## Platform Update Issues
+
+The log of every update is `/opt/lacylights/logs/update.log`.
+
+### "nginx config was edited by hand and was not updated"
+
+The platform update kept your nginx file because it does not match any version
+LacyLights shipped. Everything else was updated. To move to the current config:
+
+1. Compare your file with the new one, which is at
+   `config/nginx/sites-available/lacylights` in the
+   [lacylights-rpi repository](https://github.com/bbernstein/lacylights-rpi):
+   `cat /etc/nginx/sites-available/lacylights`
+2. Keep a copy of your file outside `sites-available`:
+   `sudo cp /etc/nginx/sites-available/lacylights /etc/nginx/lacylights.mine`
+3. Save the new file as `/etc/nginx/sites-available/lacylights` (with
+   `sudo`), then check and load it:
+   `sudo nginx -t && sudo systemctl reload nginx`
+
+If you need to keep your changes, keep your file and copy over only what you
+want from the new one. Later platform updates will keep leaving it alone.
+
+The captive portal file (`lacylights-captive`) is treated the same way.
+
+### "nginx config test already fails" or nginx is missing
+
+Fix nginx first (`sudo nginx -t` shows the problem). The platform version is
+already recorded, so to apply the new nginx config afterwards, remove the
+record and update again:
+
+```bash
+sudo rm /opt/lacylights/platform/.lacylights-version
+sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi
+```
+
+### The platform update failed
+
+A failed update leaves the recorded version unchanged. If nginx rejected the
+new config, the old one was put back; copies are in
+`/etc/nginx/<name>.bak-<date>_<time>`.
+
 ## Service Issues
 
 ### Service Won't Start After Boot (Network Issues)

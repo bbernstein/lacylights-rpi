@@ -578,6 +578,7 @@ if [ "$DEPLOY_BACKEND" = true ]; then
         "update-repos.sh"
         "update-repos-wrapper.sh"
         "self-update.sh"
+        "update-platform.sh"
         "run-update.sh"
     )
 
@@ -607,6 +608,11 @@ if [ "$DEPLOY_BACKEND" = true ]; then
     ssh "$PI_HOST" "sudo chmod +x $CHMOD_TARGETS && sudo chown lacylights:lacylights /opt/lacylights/scripts/*"
 
     print_success "Update scripts deployed"
+
+    # Record the platform version these scripts come from
+    PLATFORM_VERSION=$(cat "$LOCAL_DIR/VERSION")
+    print_info "Setting platform version to v${PLATFORM_VERSION#v}"
+    echo "v${PLATFORM_VERSION#v}" | ssh "$PI_HOST" "sudo mkdir -p /opt/lacylights/platform && sudo tee /opt/lacylights/platform/.lacylights-version > /dev/null"
 fi
 
 # Setup version management directories

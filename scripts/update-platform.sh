@@ -1,0 +1,399 @@
+#!/usr/bin/env bash
+#
+# Update the LacyLights platform (the lacylights-rpi scripts and nginx config)
+# from a release on the distribution server.
+#
+# Usage: update-platform.sh [version|latest]    (needs root)
+#
+# Nothing installed is touched until the download has passed its checksum and
+# every file in it has been checked. An nginx file that was edited by hand is
+# left alone, and a new one that nginx rejects is put back.
+#
+# This script replaces itself while it runs. That is safe because every file is
+# installed by rename, so bash keeps reading the old one.
+#
+# Sourcing it only defines the functions (tests/update-platform-test.sh).
+
+set -euo pipefail
+
+# Fixed on purpose: this runs as root, so no path or URL comes from the
+# environment. The tests rewrite these lines in a copy of the script.
+LACYLIGHTS_ROOT="/opt/lacylights"
+NGINX_DIR="/etc/nginx"
+TMP_BASE="/tmp"
+DIST_BASE_URL="https://dist.lacylights.com/releases/rpi"
+
+PLATFORM_DIR="$LACYLIGHTS_ROOT/platform"
+SCRIPTS_DIR="$LACYLIGHTS_ROOT/scripts"
+VERSION_FILE="$PLATFORM_DIR/.lacylights-version"
+NOTICE_FILE="$PLATFORM_DIR/notice"
+LOCK_FILE="$PLATFORM_DIR/.lock"
+
+# The same pattern as run-update.sh
+VERSION_PATTERN='^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$'
+SUPPORT_MARKER="# supports: lacylights-rpi"
+
+# Set by main and the functions it calls
+WORK_DIR=""
+TARGET_VERSION=""
+NOTICE=""
+
+say() { echo "platform update: $1"; }
+error() { echo "platform update ERROR: $1" >&2; }
+
+require_root() { [ "$(id -u)" -eq 0 ]; }
+
+# take_lock: only one platform update at a time. The lock is held until exit.
+take_lock() {
+    command -v flock >/dev/null 2>&1 || return 0
+    exec 9>"$LOCK_FILE" || return 1
+    if ! flock -n 9; then
+        error "another platform update is already running"
+        return 1
+    fi
+}
+
+sha256_of() {
+    local out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out=$(sha256sum "$1") || return 1
+    else
+        out=$(shasum -a 256 "$1") || return 1
+    fi
+    echo "${out%% *}"
+}
+
+# json_field <file> <key>: print a top-level string value, or nothing.
+json_field() {
+    if command -v jq >/dev/null 2>&1; then
+        jq -r --arg key "$2" '.[$key] // empty' "$1"
+    else
+        python3 -c 'import json, sys
+with open(sys.argv[1]) as f:
+    value = json.load(f).get(sys.argv[2])
+if value is not None:
+    print(value)' "$1" "$2"
+    fi
+}
+
+# download <url> <file>
+download() {
+    curl -fsSL --proto '=https' --connect-timeout 20 --max-time 300 -o "$2" "$1"
+}
+
+# resolve_version <version|latest>: fetch the release metadata into
+# $WORK_DIR/metadata.json and set TARGET_VERSION (with a "v").
+resolve_version() {
+    local requested="$1" name url version
+    name="latest"
+    [ "$requested" = "latest" ] || name="${requested#v}"
+    url="$DIST_BASE_URL/$name.json"
+
+    if ! download "$url" "$WORK_DIR/metadata.json"; then
+        error "could not fetch release metadata from $url"
+        return 1
+    fi
+    version=$(json_field "$WORK_DIR/metadata.json" version) || version=""
+    version="${version#v}"
+    if [[ ! "$version" =~ $VERSION_PATTERN ]]; then
+        error "release metadata from $url has no valid version"
+        return 1
+    fi
+    if [ "$requested" != "latest" ] && [ "$version" != "$name" ]; then
+        error "release metadata from $url is for version '$version'"
+        return 1
+    fi
+    TARGET_VERSION="v$version"
+}
+
+# fetch_package: download the release named by the metadata, verify it and
+# unpack it into $WORK_DIR/pkg.
+fetch_package() {
+    local url expected actual archive="$WORK_DIR/package.tar.gz"
+    url=$(json_field "$WORK_DIR/metadata.json" url) || url=""
+    expected=$(json_field "$WORK_DIR/metadata.json" sha256) || expected=""
+    if [ -z "$url" ]; then
+        error "release metadata has no download URL"
+        return 1
+    fi
+    if [ -z "$expected" ]; then
+        error "release metadata has no SHA-256, refusing to install"
+        return 1
+    fi
+
+    say "downloading $TARGET_VERSION"
+    if ! download "$url" "$archive"; then
+        error "could not download $url"
+        return 1
+    fi
+    actual=$(sha256_of "$archive") || actual=""
+    if [ "$actual" != "$expected" ]; then
+        error "SHA-256 checksum mismatch (expected $expected, got ${actual:-nothing})"
+        return 1
+    fi
+
+    if ! mkdir "$WORK_DIR/pkg" || ! tar -xzf "$archive" -C "$WORK_DIR/pkg"; then
+        error "could not unpack the release archive"
+        return 1
+    fi
+}
+
+# plain_file <dir> <relative path>: a regular file, with no symlink anywhere
+# on the way from <dir>.
+plain_file() {
+    local path="$1" part IFS=/
+    for part in $2; do
+        path="$path/$part"
+        [ ! -L "$path" ] || return 1
+    done
+    [ -f "$path" ]
+}
+
+# validate_package <dir>: check everything the update will read.
+validate_package() {
+    local pkg="$1" rel version=""
+
+    for rel in VERSION \
+        scripts/update-platform.sh scripts/update-repos.sh scripts/update-repos-wrapper.sh \
+        scripts/self-update.sh scripts/run-update.sh \
+        config/nginx/sites-available/lacylights config/nginx/shipped.sha256; do
+        if ! plain_file "$pkg" "$rel"; then
+            error "release $TARGET_VERSION is missing $rel (or it is not a regular file)"
+            return 1
+        fi
+    done
+    # Optional files must still be regular files when present
+    for rel in scripts/wifi-mode-check.sh scripts/gpio-button-monitor.sh \
+        nginx/sites-available/lacylights-captive; do
+        if { [ -e "$pkg/$rel" ] || [ -L "$pkg/$rel" ]; } && ! plain_file "$pkg" "$rel"; then
+            error "$rel in the release is not a regular file"
+            return 1
+        fi
+    done
+
+    read -r version < "$pkg/VERSION" || true
+    if [ "$version" != "${TARGET_VERSION#v}" ]; then
+        error "VERSION in the release is '$version', expected '${TARGET_VERSION#v}'"
+        return 1
+    fi
+    if ! grep -qxF "$SUPPORT_MARKER" "$pkg/scripts/run-update.sh"; then
+        error "run-update.sh in the release lacks the line '$SUPPORT_MARKER'"
+        return 1
+    fi
+    # Every script install_scripts may copy
+    for rel in update-platform.sh update-repos.sh update-repos-wrapper.sh self-update.sh \
+        run-update.sh wifi-mode-check.sh gpio-button-monitor.sh; do
+        if [ -f "$pkg/scripts/$rel" ] && ! bash -n "$pkg/scripts/$rel"; then
+            error "syntax error in scripts/$rel"
+            return 1
+        fi
+    done
+}
+
+# install_file <source> <destination> <mode> <owner>: write a temp file next to
+# the destination, then rename it over the destination.
+install_file() {
+    local tmp
+    tmp=$(mktemp "$(dirname "$2")/.$(basename "$2").XXXXXX") || return 1
+    if cp "$1" "$tmp" && chmod "$3" "$tmp" && chown "$4" "$tmp" && mv -f "$tmp" "$2"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# restore_file <saved copy> <destination>: put a copy made with "cp -p" back,
+# keeping its mode and owner, again by rename.
+restore_file() {
+    local tmp
+    tmp=$(mktemp "$(dirname "$2")/.$(basename "$2").XXXXXX") || return 1
+    if cp -p "$1" "$tmp" && mv -f "$tmp" "$2"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# Where each nginx site lives in a release
+nginx_source() {
+    case "$2" in
+        lacylights) echo "$1/config/nginx/sites-available/lacylights" ;;
+        *) echo "$1/nginx/sites-available/$2" ;;
+    esac
+}
+
+reload_nginx() {
+    systemctl is-active --quiet nginx || return 0
+    systemctl reload nginx
+}
+
+# restore_nginx <timestamp> <site>...: put the backed up sites back and load
+# them again.
+restore_nginx() {
+    local stamp="$1" name
+    shift
+    for name in "$@"; do
+        restore_file "$NGINX_DIR/$name.bak-$stamp" "$NGINX_DIR/sites-available/$name" ||
+            error "could not restore $name; copy $NGINX_DIR/$name.bak-$stamp back by hand"
+    done
+    if nginx -t && reload_nginx; then
+        say "the previous nginx config is back in place"
+    else
+        error "nginx did not accept the restored config; check: sudo nginx -t"
+    fi
+}
+
+# update_nginx <pkgdir>: replace the installed site configs that still match a
+# version LacyLights shipped. Sets NOTICE when a site is left as it is.
+# Returns 1 only after a failed change, with the old files restored.
+update_nginx() {
+    local pkg="$1" name source dest stamp
+    local pending=()
+
+    if ! command -v nginx >/dev/null 2>&1; then
+        NOTICE="nginx is not installed, so its config was not updated"
+        return 0
+    fi
+    if [ ! -f "$NGINX_DIR/sites-available/lacylights" ]; then
+        NOTICE="nginx site file is missing, so the nginx config was not updated"
+        return 0
+    fi
+
+    for name in lacylights lacylights-captive; do
+        source=$(nginx_source "$pkg" "$name")
+        dest="$NGINX_DIR/sites-available/$name"
+        { [ -f "$dest" ] && [ -f "$source" ]; } || continue
+        cmp -s "$source" "$dest" && continue
+        if ! grep -qxF "$(sha256_of "$dest")  $name" "$pkg/config/nginx/shipped.sha256"; then
+            NOTICE="nginx config was edited by hand and was not updated; see docs/TROUBLESHOOTING.md"
+            continue
+        fi
+        pending+=("$name")
+    done
+    [ "${#pending[@]}" -gt 0 ] || return 0
+
+    if ! nginx -t; then
+        NOTICE="nginx config test already fails, so nginx was left unchanged; see docs/TROUBLESHOOTING.md"
+        return 0
+    fi
+
+    stamp=$(date +%Y%m%d_%H%M%S)
+    for name in "${pending[@]}"; do
+        if ! cp -p "$NGINX_DIR/sites-available/$name" "$NGINX_DIR/$name.bak-$stamp"; then
+            error "could not back up the nginx site $name"
+            return 1
+        fi
+    done
+
+    for name in "${pending[@]}"; do
+        say "updating the nginx site $name (backup: $NGINX_DIR/$name.bak-$stamp)"
+        if ! install_file "$(nginx_source "$pkg" "$name")" "$NGINX_DIR/sites-available/$name" 0644 root:root; then
+            error "could not install the nginx site $name"
+            restore_nginx "$stamp" "${pending[@]}"
+            return 1
+        fi
+    done
+
+    if ! nginx -t || ! reload_nginx; then
+        error "nginx rejected the new config"
+        restore_nginx "$stamp" "${pending[@]}"
+        return 1
+    fi
+}
+
+# install_scripts <pkgdir>: install the scripts, all or none. run-update.sh is
+# last because it holds the support marker.
+install_scripts() {
+    local pkg="$1" name done_name previous="$WORK_DIR/previous"
+    local names=(update-platform.sh update-repos.sh update-repos-wrapper.sh self-update.sh)
+    local installed=()
+
+    for name in wifi-mode-check.sh gpio-button-monitor.sh; do
+        if [ -f "$SCRIPTS_DIR/$name" ] && [ -f "$pkg/scripts/$name" ]; then
+            names+=("$name")
+        fi
+    done
+    names+=(run-update.sh)
+
+    mkdir -p "$previous" "$SCRIPTS_DIR" || return 1
+    for name in "${names[@]}"; do
+        if [ -f "$SCRIPTS_DIR/$name" ] && ! cp -p "$SCRIPTS_DIR/$name" "$previous/$name"; then
+            error "could not save a copy of $name"
+            return 1
+        fi
+    done
+
+    for name in "${names[@]}"; do
+        if ! install_file "$pkg/scripts/$name" "$SCRIPTS_DIR/$name" 0755 lacylights:lacylights; then
+            error "could not install $name, putting the previous scripts back"
+            # ${a[@]+...}: bash 3.2 rejects an empty array under "set -u"
+            for done_name in ${installed[@]+"${installed[@]}"}; do
+                if [ -f "$previous/$done_name" ]; then
+                    restore_file "$previous/$done_name" "$SCRIPTS_DIR/$done_name" ||
+                        error "could not restore $done_name"
+                else
+                    rm -f "$SCRIPTS_DIR/$done_name"
+                fi
+            done
+            return 1
+        fi
+        installed+=("$name")
+    done
+}
+
+# write_state <file> <text>: a small root-owned file the backend can read.
+write_state() {
+    echo "$2" > "$WORK_DIR/state" && install_file "$WORK_DIR/state" "$1" 0644 root:root
+}
+
+write_notice() {
+    if [ -z "$NOTICE" ]; then
+        rm -f "$NOTICE_FILE"
+    else
+        say "$NOTICE"
+        write_state "$NOTICE_FILE" "$NOTICE"
+    fi
+}
+
+main() {
+    local requested="${1:-latest}"
+
+    if ! require_root; then
+        error "update-platform.sh must run as root (use sudo)"
+        return 1
+    fi
+    if [ "$requested" != "latest" ] && [[ ! "$requested" =~ $VERSION_PATTERN ]]; then
+        error "Invalid version format: $requested"
+        return 1
+    fi
+
+    umask 022
+    mkdir -p "$PLATFORM_DIR" || return 1
+    take_lock || return 1
+
+    WORK_DIR=$(mktemp -d "$TMP_BASE/lacylights-platform.XXXXXX") || return 1
+    trap 'rm -rf "$WORK_DIR"' EXIT
+    NOTICE=""
+
+    resolve_version "$requested" || return 1
+    if [ "$(cat "$VERSION_FILE" 2>/dev/null)" = "$TARGET_VERSION" ]; then
+        say "already at $TARGET_VERSION"
+        return 0
+    fi
+
+    fetch_package || return 1
+    validate_package "$WORK_DIR/pkg" || return 1
+    update_nginx "$WORK_DIR/pkg" || return 1
+    install_scripts "$WORK_DIR/pkg" || return 1
+    write_notice || return 1
+    # Last: the version is recorded only when everything above worked
+    write_state "$VERSION_FILE" "$TARGET_VERSION" || return 1
+    say "updated to $TARGET_VERSION"
+}
+
+# Run main only when executed. "exit" is inside the block so that bash never
+# reads this file again after main has replaced it.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+    exit $?
+fi

@@ -187,12 +187,35 @@ check_copies_identical() {
     fi
 }
 
+# A Pi's site file is replaced by a platform update only when its SHA-256 is in
+# config/nginx/shipped.sha256, so every version that ships must be listed there.
+SHIPPED_LIST="config/nginx/shipped.sha256"
+
+check_shipped() {
+    local rel="$1" name out line
+    name="$(basename "$rel")"
+    if command -v sha256sum >/dev/null 2>&1; then
+        out="$(sha256sum "$REPO_ROOT/$rel")"
+    else
+        out="$(shasum -a 256 "$REPO_ROOT/$rel")"
+    fi
+    line="${out%% *}  $name"
+    if grep -qxF "$line" "$REPO_ROOT/$SHIPPED_LIST" 2>/dev/null; then
+        pass "$rel is listed in $SHIPPED_LIST"
+    else
+        fail "$rel is listed in $SHIPPED_LIST (add this line and keep the older ones: $line)"
+    fi
+}
+
 echo "nginx config tests"
 self_test
 for config in "${CONFIGS[@]}"; do
     check_config "$config"
 done
 check_copies_identical "${MAIN_COPIES[0]}" "${MAIN_COPIES[1]}"
+for config in "${CONFIGS[@]}"; do
+    check_shipped "$config"
+done
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES check(s) failed" >&2

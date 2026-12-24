@@ -1,0 +1,637 @@
+#!/usr/bin/env bash
+#
+# Tests for scripts/update-platform.sh and for the platform parts of
+# scripts/run-update.sh, scripts/update-repos.sh and setup/04.
+#
+# Every case builds its own fake Pi in a temp folder and runs a copy of the
+# script whose LACYLIGHTS_ROOT, NGINX_DIR and TMP_BASE point into it. PATH
+# holds only stubs (curl, nginx, systemctl, chown) and links to plain tools,
+# so nothing on the machine running the test is touched, a real nginx is never
+# seen, and jq is left out as on a Pi.
+#
+# Usage: tests/update-platform-test.sh
+
+set -euo pipefail
+unset CDPATH
+
+TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$TEST_DIR/.." && pwd)"
+SCRIPT="$REPO_ROOT/scripts/update-platform.sh"
+EDITED_NOTICE="nginx config was edited by hand and was not updated; see docs/TROUBLESHOOTING.md"
+SCRIPTS_ALWAYS=(update-platform.sh update-repos.sh update-repos-wrapper.sh self-update.sh run-update.sh)
+
+FAILURES=0
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+pass() { echo "  ok   - $1"; }
+fail() { echo "  FAIL - $1" >&2; FAILURES=$((FAILURES + 1)); }
+assert_eq() {
+    if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (expected '$1', got '$2')"; fi
+}
+assert_has() {
+    case "$1" in
+        *"$2"*) pass "$3" ;;
+        *) fail "$3 (no '$2' in: $1)" ;;
+    esac
+}
+assert_lacks() {
+    case "$1" in
+        *"$2"*) fail "$3 (found '$2' in: $1)" ;;
+        *) pass "$3" ;;
+    esac
+}
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+inode_of() {
+    local inode rest
+    # shellcheck disable=SC2034
+    read -r inode rest <<< "$(ls -i "$1")"
+    echo "$inode"
+}
+content() { cat "$1" 2>/dev/null || echo "<missing>"; }
+sha_of() {
+    local out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out=$(sha256sum "$1")
+    else
+        out=$(shasum -a 256 "$1")
+    fi
+    echo "${out%% *}"
+}
+
+# --- Tools and stubs ---
+
+TOOLS="$WORK/tools"
+BIN="$WORK/bin"
+mkdir -p "$TOOLS" "$BIN"
+for tool in awk basename cat chmod cmp cp date dirname env find grep gzip head id \
+    ln ls mkdir mktemp mv perl python3 rm sed sha256sum shasum sleep sort stat tail tar tee tr wc; do
+    path=$(command -v "$tool" || true)
+    [ -z "$path" ] || ln -s "$path" "$TOOLS/$tool"
+done
+# Run the scripts under the same bash as this test (3.2 on macOS /bin/bash).
+ln -s "$BASH" "$TOOLS/bash"
+
+cat > "$BIN/curl" <<'STUB'
+#!/usr/bin/env bash
+out="" url="" code=false
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift ;;
+        -w) code=true; shift ;;
+        --proto|--connect-timeout|--max-time|--retry) shift ;;
+        http*) url="$1" ;;
+    esac
+    shift
+done
+echo "$url" >> "$STUB_STATE/curl.log"
+file="$STUB_DIST/${url#https://dist.lacylights.com/releases/rpi/}"
+if [ ! -f "$file" ]; then
+    [ "$code" = false ] || printf '404'
+    exit 22
+fi
+if [ -n "$out" ]; then cp "$file" "$out"; else cat "$file"; fi
+[ "$code" = false ] || printf '200'
+STUB
+cat > "$BIN/nginx" <<'STUB'
+#!/usr/bin/env bash
+# "nginx -t" fails when a site holds the word BROKEN or the test says so.
+echo "nginx $*" >> "$STUB_STATE/calls.log"
+[ ! -e "$STUB_STATE/nginx-broken" ] || exit 1
+! grep -q BROKEN "$STUB_NGINX_DIR"/sites-available/* 2>/dev/null
+STUB
+cat > "$BIN/systemctl" <<'STUB'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$STUB_STATE/calls.log"
+case "$1" in
+    is-active) [ ! -e "$STUB_STATE/nginx-inactive" ] ;;
+    reload)
+        if [ -e "$STUB_STATE/reload-fails-once" ]; then
+            rm "$STUB_STATE/reload-fails-once"
+            exit 1
+        fi
+        ;;
+esac
+STUB
+cat > "$BIN/chown" <<'STUB'
+#!/usr/bin/env bash
+echo "chown $*" >> "$STUB_STATE/calls.log"
+if [ -f "$STUB_STATE/chown-fails" ]; then
+    case "$*" in *"$(cat "$STUB_STATE/chown-fails")"*) exit 1 ;; esac
+fi
+STUB
+# macOS has no flock(1). This stand-in takes a real flock(2) lock on the
+# caller's file descriptor, so the lock behaves as on a Pi.
+if command -v flock >/dev/null 2>&1; then
+    ln -s "$(command -v flock)" "$TOOLS/flock"
+else
+    cat > "$BIN/flock" <<'STUB'
+#!/usr/bin/env bash
+exec python3 -c 'import fcntl, sys
+fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$2" 2>/dev/null
+STUB
+fi
+chmod +x "$BIN"/*
+
+# --- Fake releases and fake Pi ---
+
+# make_package <dir> <X.Y.Z>: a release tree whose files all say "new".
+make_package() {
+    local dir="$1" version="$2" name
+    mkdir -p "$dir/scripts" "$dir/config/nginx/sites-available" "$dir/nginx/sites-available"
+    echo "$version" > "$dir/VERSION"
+    for name in "${SCRIPTS_ALWAYS[@]}" wifi-mode-check.sh gpio-button-monitor.sh; do
+        printf '#!/bin/bash\n# new %s\n' "$name" > "$dir/scripts/$name"
+    done
+    echo "# supports: lacylights-rpi" >> "$dir/scripts/run-update.sh"
+    echo "new main site" > "$dir/config/nginx/sites-available/lacylights"
+    echo "new captive site" > "$dir/nginx/sites-available/lacylights-captive"
+    echo "old main site" > "$WORK/old-main"
+    echo "old captive site" > "$WORK/old-captive"
+    {
+        echo "$(sha_of "$WORK/old-main")  lacylights"
+        echo "$(sha_of "$WORK/old-captive")  lacylights-captive"
+    } > "$dir/config/nginx/shipped.sha256"
+}
+
+# publish <X.Y.Z>: put $PKG on the fake dist server as that release and as latest.
+publish() {
+    local version="$1" archive="lacylights-rpi-$1.tar.gz"
+    tar -czf "$DIST/$archive" -C "$PKG" .
+    printf '{"version": "%s", "url": "https://dist.lacylights.com/releases/rpi/%s", "sha256": "%s"}\n' \
+        "$version" "$archive" "$(sha_of "$DIST/$archive")" > "$DIST/$version.json"
+    cp "$DIST/$version.json" "$DIST/latest.json"
+}
+
+# new_case <name>: a Pi on platform v0.2.23 and a published release 0.2.24.
+new_case() {
+    CASE="$WORK/cases/$1"
+    echo "# $1"
+    PI="$CASE/opt/lacylights"
+    SCRIPTS="$PI/scripts"
+    PLATFORM="$PI/platform"
+    NGINX="$CASE/etc/nginx"
+    DIST="$CASE/dist"
+    STATE="$CASE/state"
+    PKG="$CASE/pkg"
+    mkdir -p "$SCRIPTS" "$PLATFORM" "$NGINX/sites-available" "$DIST" "$STATE" "$CASE/tmp" "$CASE/runner"
+    local name
+    for name in "${SCRIPTS_ALWAYS[@]}"; do
+        printf '#!/bin/bash\n# old %s\n' "$name" > "$SCRIPTS/$name"
+    done
+    echo "v0.2.23" > "$PLATFORM/.lacylights-version"
+    echo "old main site" > "$NGINX/sites-available/lacylights"
+    make_package "$PKG" 0.2.24
+    publish 0.2.24
+}
+
+# reroot <copy>: update-platform.sh pointed at this case's fake Pi.
+reroot() {
+    sed -e "s|^LACYLIGHTS_ROOT=.*|LACYLIGHTS_ROOT=\"$PI\"|" \
+        -e "s|^NGINX_DIR=.*|NGINX_DIR=\"$NGINX\"|" \
+        -e "s|^TMP_BASE=.*|TMP_BASE=\"$CASE/tmp\"|" \
+        -e "s|^require_root() .*|require_root() { true; }|" \
+        "$SCRIPT" > "$1"
+    chmod +x "$1"
+}
+
+in_pi() {
+    STUB_STATE="$STATE" STUB_DIST="$DIST" STUB_NGINX_DIR="$NGINX" PATH="$BIN:$TOOLS" "$@"
+}
+
+# run_update [args]: sets RC and OUT.
+run_update() {
+    reroot "$CASE/runner/update-platform.sh"
+    RC=0
+    OUT=$(in_pi bash "$CASE/runner/update-platform.sh" "$@" 2>&1) || RC=$?
+}
+
+# Everything an update may change, as "mode hash path" lines.
+snapshot() {
+    local file
+    find "$PI" "$NGINX" -type f ! -name '.lock' | sort | while IFS= read -r file; do
+        echo "$(mode_of "$file") $(sha_of "$file") ${file#"$CASE"/}"
+    done
+}
+
+assert_scripts_new() {
+    local name bad=""
+    for name in "${SCRIPTS_ALWAYS[@]}"; do
+        case "$(content "$SCRIPTS/$name")" in
+            *"# new $name"*) ;;
+            *) bad="$bad $name" ;;
+        esac
+    done
+    if [ -z "$bad" ]; then pass "all scripts are replaced"; else fail "all scripts are replaced (not:$bad)"; fi
+}
+
+assert_installed() {
+    assert_eq 0 "$RC" "update succeeds ($OUT)"
+    assert_eq "v0.2.24" "$(content "$PLATFORM/.lacylights-version")" "version file records v0.2.24"
+    assert_scripts_new
+}
+
+# assert_refused <text>: the run failed with <text> and changed nothing.
+assert_refused() {
+    assert_eq 1 "$RC" "update is refused"
+    assert_has "$OUT" "$1" "the reason is reported"
+    assert_eq "$BEFORE" "$(snapshot)" "nothing installed is changed"
+    assert_eq "" "$(ls -A "$CASE/tmp")" "temp folder is removed"
+}
+
+# --- update-platform.sh ---
+
+new_case happy_path
+run_update
+assert_installed
+assert_eq "new main site" "$(content "$NGINX/sites-available/lacylights")" "main site is replaced"
+assert_eq 644 "$(mode_of "$NGINX/sites-available/lacylights")" "main site has mode 644"
+assert_eq 755 "$(mode_of "$SCRIPTS/run-update.sh")" "scripts have mode 755"
+assert_eq 644 "$(mode_of "$PLATFORM/.lacylights-version")" "version file is readable by the backend"
+calls=$(content "$STATE/calls.log")
+assert_has "$calls" "chown lacylights:lacylights $SCRIPTS/.run-update.sh." "scripts are owned by lacylights"
+assert_has "$calls" "chown root:root $NGINX/sites-available/.lacylights." "site is owned by root"
+assert_has "$calls" "systemctl reload nginx" "nginx is reloaded"
+assert_lacks "$calls" "restart" "nginx is never restarted"
+assert_eq "old main site" "$(cat "$NGINX"/lacylights.bak-*)" "old site is backed up outside sites-available"
+assert_eq "<missing>" "$(content "$PLATFORM/notice")" "no notice"
+assert_eq "<missing>" "$(content "$NGINX/sites-available/lacylights-captive")" "absent captive site is not created"
+assert_eq "<missing>" "$(content "$SCRIPTS/wifi-mode-check.sh")" "absent wifi script is not added"
+assert_eq "<missing>" "$(content "$SCRIPTS/gpio-button-monitor.sh")" "absent gpio script is not added"
+assert_eq "" "$(ls -A "$CASE/tmp")" "temp folder is removed"
+assert_eq "" "$(find "$SCRIPTS" "$NGINX/sites-available" -name '.*' -type f)" "no temp files are left behind"
+assert_has "$(grep "chown lacylights:lacylights $SCRIPTS/" "$STATE/calls.log" | tail -n 1)" \
+    "/.run-update.sh." "run-update.sh is installed last"
+
+new_case optional_scripts_and_captive
+printf '#!/bin/bash\n# old\n' > "$SCRIPTS/wifi-mode-check.sh"
+printf '#!/bin/bash\n# old\n' > "$SCRIPTS/gpio-button-monitor.sh"
+echo "old captive site" > "$NGINX/sites-available/lacylights-captive"
+run_update v0.2.24
+assert_installed
+assert_has "$(content "$SCRIPTS/wifi-mode-check.sh")" "# new wifi-mode-check.sh" "installed wifi script is updated"
+assert_has "$(content "$SCRIPTS/gpio-button-monitor.sh")" "# new gpio-button-monitor.sh" "installed gpio script is updated"
+assert_eq "new captive site" "$(content "$NGINX/sites-available/lacylights-captive")" "installed captive site is updated"
+
+new_case already_current
+echo "v0.2.24" > "$PLATFORM/.lacylights-version"
+BEFORE=$(snapshot)
+run_update 0.2.24
+assert_eq 0 "$RC" "succeeds"
+assert_has "$OUT" "already at v0.2.24" "says it is already installed"
+assert_eq "$BEFORE" "$(snapshot)" "nothing is changed"
+assert_lacks "$(content "$STATE/curl.log")" ".tar.gz" "the archive is not downloaded"
+
+new_case bad_version_argument
+BEFORE=$(snapshot)
+run_update '1.2.3;id'
+assert_refused "Invalid version"
+assert_eq "<missing>" "$(content "$STATE/curl.log")" "nothing is requested"
+
+new_case not_root
+printf '#!/bin/sh\necho 1000\n' > "$CASE/runner/id"
+chmod +x "$CASE/runner/id"
+sed -e "s|^LACYLIGHTS_ROOT=.*|LACYLIGHTS_ROOT=\"$PI\"|" "$SCRIPT" > "$CASE/runner/plain.sh"
+BEFORE=$(snapshot)
+RC=0
+OUT=$(STUB_STATE="$STATE" PATH="$CASE/runner:$BIN:$TOOLS" bash "$CASE/runner/plain.sh" 2>&1) || RC=$?
+assert_eq 1 "$RC" "refused without root"
+assert_has "$OUT" "must run as root" "says it needs root"
+assert_eq "$BEFORE" "$(snapshot)" "nothing is changed"
+
+new_case checksum_wrong
+printf 'x' >> "$DIST/lacylights-rpi-0.2.24.tar.gz"
+BEFORE=$(snapshot)
+run_update
+assert_refused "checksum mismatch"
+
+new_case checksum_missing
+sed -e 's/, "sha256": "[0-9a-f]*"//' "$DIST/latest.json" > "$DIST/latest.tmp"
+mv "$DIST/latest.tmp" "$DIST/latest.json"
+BEFORE=$(snapshot)
+run_update
+assert_refused "no SHA-256"
+
+new_case metadata_is_for_another_version
+cp "$DIST/0.2.24.json" "$DIST/0.2.25.json"
+BEFORE=$(snapshot)
+run_update 0.2.25
+assert_refused "is for version '0.2.24'"
+
+new_case package_without_update_platform
+rm "$PKG/scripts/update-platform.sh"
+publish 0.2.24
+BEFORE=$(snapshot)
+run_update
+assert_refused "scripts/update-platform.sh"
+
+new_case package_without_marker
+printf '#!/bin/bash\n' > "$PKG/scripts/run-update.sh"
+publish 0.2.24
+BEFORE=$(snapshot)
+run_update
+assert_refused "supports: lacylights-rpi"
+
+new_case version_mismatch_in_package
+echo "0.2.22" > "$PKG/VERSION"
+publish 0.2.24
+BEFORE=$(snapshot)
+run_update
+assert_refused "VERSION"
+
+new_case syntax_error
+printf '#!/bin/bash\nif true; then\n' > "$PKG/scripts/self-update.sh"
+publish 0.2.24
+BEFORE=$(snapshot)
+run_update
+assert_refused "syntax error"
+
+new_case symlinked_file
+rm "$PKG/scripts/update-repos.sh"
+ln -s self-update.sh "$PKG/scripts/update-repos.sh"
+publish 0.2.24
+BEFORE=$(snapshot)
+run_update
+assert_refused "scripts/update-repos.sh"
+
+new_case symlinked_folder
+mv "$PKG/config" "$PKG/real-config"
+ln -s real-config "$PKG/config"
+publish 0.2.24
+BEFORE=$(snapshot)
+run_update
+assert_refused "config/nginx"
+
+new_case edited_nginx_is_kept_then_notice_cleared
+echo "hand edited" > "$NGINX/sites-available/lacylights"
+echo "old captive site" > "$NGINX/sites-available/lacylights-captive"
+run_update
+assert_installed
+assert_eq "hand edited" "$(content "$NGINX/sites-available/lacylights")" "edited site is kept"
+assert_eq "new captive site" "$(content "$NGINX/sites-available/lacylights-captive")" "the unedited site is still updated"
+assert_eq "$EDITED_NOTICE" "$(content "$PLATFORM/notice")" "notice explains"
+echo "old main site" > "$NGINX/sites-available/lacylights"
+make_package "$PKG" 0.2.25
+publish 0.2.25
+run_update
+assert_eq 0 "$RC" "a later update succeeds ($OUT)"
+assert_eq "new main site" "$(content "$NGINX/sites-available/lacylights")" "site is replaced"
+assert_eq "<missing>" "$(content "$PLATFORM/notice")" "notice is removed on a clean run"
+
+new_case shipped_hash_of_another_site_does_not_count
+echo "old captive site" > "$NGINX/sites-available/lacylights"
+run_update
+assert_installed
+assert_eq "old captive site" "$(content "$NGINX/sites-available/lacylights")" "site is kept"
+
+new_case nginx_broken_beforehand
+touch "$STATE/nginx-broken"
+run_update
+assert_installed
+assert_eq "old main site" "$(content "$NGINX/sites-available/lacylights")" "nginx is left alone"
+assert_has "$(content "$PLATFORM/notice")" "nginx config test already fails" "notice explains"
+assert_lacks "$(content "$STATE/calls.log")" "reload" "no reload"
+
+new_case nginx_absent
+mv "$BIN/nginx" "$WORK/nginx.stub"
+run_update
+mv "$WORK/nginx.stub" "$BIN/nginx"
+assert_installed
+assert_eq "old main site" "$(content "$NGINX/sites-available/lacylights")" "site is left alone"
+assert_has "$(content "$PLATFORM/notice")" "nginx is not installed" "notice explains"
+
+new_case site_file_absent
+rm "$NGINX/sites-available/lacylights"
+run_update
+assert_installed
+assert_eq "<missing>" "$(content "$NGINX/sites-available/lacylights")" "no site is created"
+assert_has "$(content "$PLATFORM/notice")" "nginx site file is missing" "notice explains"
+
+new_case nginx_inactive
+touch "$STATE/nginx-inactive"
+run_update
+assert_installed
+assert_eq "new main site" "$(content "$NGINX/sites-available/lacylights")" "site is replaced"
+assert_lacks "$(content "$STATE/calls.log")" "reload" "a stopped nginx is not reloaded"
+
+# Both sites are being replaced; a failure must put both back.
+for failure in test_fails_after_change reload_fails second_site_install_fails; do
+    new_case "$failure"
+    echo "old captive site" > "$NGINX/sites-available/lacylights-captive"
+    case "$failure" in
+        test_fails_after_change)
+            echo "BROKEN" > "$PKG/config/nginx/sites-available/lacylights"
+            publish 0.2.24
+            ;;
+        reload_fails) touch "$STATE/reload-fails-once" ;;
+        second_site_install_fails) echo "/.lacylights-captive." > "$STATE/chown-fails" ;;
+    esac
+    BEFORE=$(snapshot)
+    run_update
+    assert_eq 1 "$RC" "update fails"
+    assert_eq "old main site" "$(content "$NGINX/sites-available/lacylights")" "main site is restored byte for byte"
+    assert_eq "old captive site" "$(content "$NGINX/sites-available/lacylights-captive")" "captive site is restored"
+    assert_eq "$BEFORE" "$(snapshot | grep -v '\.bak-')" "scripts and version file are untouched"
+    if [ "$failure" != second_site_install_fails ]; then
+        last=$(grep -E '^(nginx -t|systemctl reload)' "$STATE/calls.log" | tail -n 2 | tr '\n' ' ')
+        assert_eq "nginx -t systemctl reload nginx " "$last" "the restored config is tested and reloaded"
+    fi
+done
+
+new_case script_install_fails_midway
+printf '#!/bin/bash\n# old\n' > "$SCRIPTS/wifi-mode-check.sh"
+chmod 700 "$SCRIPTS/update-repos.sh"
+rm "$SCRIPTS/self-update.sh"
+echo "/.wifi-mode-check.sh." > "$STATE/chown-fails"
+BEFORE=$(snapshot | grep -v etc/nginx)
+run_update
+assert_eq 1 "$RC" "update fails"
+assert_eq "$BEFORE" "$(snapshot | grep -v etc/nginx)" "old scripts are back, the new one is removed, version unchanged"
+
+new_case replaces_itself_while_running
+reroot "$SCRIPTS/update-platform.sh"
+for _ in 1 2 3 4 5 6 7 8 9; do
+    for _ in 1 2 3 4 5 6 7 8 9; do echo 'exit 97'; done
+done >> "$PKG/scripts/update-platform.sh"
+publish 0.2.24
+old_inode=$(inode_of "$SCRIPTS/update-platform.sh")
+RC=0
+OUT=$(in_pi "$SCRIPTS/update-platform.sh" 2>&1) || RC=$?
+assert_eq 0 "$RC" "the running script finishes ($OUT)"
+assert_eq "v0.2.24" "$(content "$PLATFORM/.lacylights-version")" "version file is written"
+assert_has "$(content "$SCRIPTS/update-platform.sh")" "exit 97" "it was replaced"
+if [ "$old_inode" != "$(inode_of "$SCRIPTS/update-platform.sh")" ]; then
+    pass "replaced by rename, not written in place"
+else
+    fail "replaced by rename, not written in place"
+fi
+
+new_case second_run_while_locked
+exec 8> "$PLATFORM/.lock"
+in_pi flock -n 8
+BEFORE=$(snapshot)
+run_update
+assert_eq 1 "$RC" "second run is refused"
+assert_has "$OUT" "already running" "says why"
+assert_eq "$BEFORE" "$(snapshot)" "nothing is changed"
+exec 8>&-
+run_update
+assert_installed
+
+new_case metadata_with_jq
+if command -v jq >/dev/null 2>&1; then
+    ln -s "$(command -v jq)" "$TOOLS/jq"
+    run_update
+    rm "$TOOLS/jq"
+    assert_installed
+else
+    pass "skipped: no jq on this machine"
+fi
+
+# The tree is put together the way release.yml does it, from the real files.
+new_case release_archive_is_valid
+copy_line=$(grep -E '^ *cp -r .* release-temp/$' "$REPO_ROOT/.github/workflows/release.yml")
+mkdir "$CASE/release-temp"
+(cd "$REPO_ROOT" && eval "${copy_line%release-temp/}\"\$CASE/release-temp/\"")
+cp "$REPO_ROOT/VERSION" "$CASE/release-temp/"
+for rel in nginx/sites-available/lacylights-captive config/nginx/sites-available/lacylights; do
+    if cmp -s "$REPO_ROOT/$rel" "$CASE/release-temp/$rel"; then
+        pass "archive holds $rel"
+    else
+        fail "archive holds $rel"
+    fi
+done
+RC=0
+OUT=$(
+    # shellcheck source-path=SCRIPTDIR source=../scripts/update-platform.sh
+    source "$SCRIPT"
+    TARGET_VERSION="v$(cat "$REPO_ROOT/VERSION")"
+    validate_package "$CASE/release-temp" 2>&1
+) || RC=$?
+assert_eq 0 "$RC" "the real release tree passes validation ($OUT)"
+
+# --- run-update.sh ---
+
+new_case run_update_sh
+sed -e "s|^LOG_FILE=.*|LOG_FILE=\"$PI/logs/update.log\"|" "$REPO_ROOT/scripts/run-update.sh" > "$SCRIPTS/run-update.sh"
+for name in update-repos.sh update-platform.sh; do
+    printf '#!/bin/sh\necho "%s $*"\n' "$name" > "$SCRIPTS/$name"
+    chmod +x "$SCRIPTS/$name"
+done
+chmod +x "$SCRIPTS/run-update.sh"
+for args in "lacylights-rpi" "lacylights-rpi v0.2.24" "lacylights-go v1.0.0"; do
+    # shellcheck disable=SC2086
+    in_pi "$SCRIPTS/run-update.sh" $args >/dev/null 2>&1 || fail "run-update.sh $args"
+done
+log=$(content "$PI/logs/update.log")
+assert_has "$log" "update-platform.sh latest" "platform update without a version asks for latest"
+assert_has "$log" "update-platform.sh v0.2.24" "platform update passes the version"
+assert_has "$log" "update-repos.sh update lacylights-go v1.0.0" "go still goes to update-repos.sh"
+assert_has "$log" "Repository: lacylights-rpi" "platform update is logged"
+if grep -qx '# supports: lacylights-rpi' "$REPO_ROOT/scripts/run-update.sh"; then
+    pass "run-update.sh carries the support marker"
+else
+    fail "run-update.sh carries the support marker"
+fi
+
+# --- update-repos.sh ---
+
+# repos <command...>: run update-repos.sh functions re-rooted on this case,
+# with the fe and go updates replaced by a record of the call.
+# SC2034, SC2329: the sourced script reads LOG_FILE and calls the replacements.
+# shellcheck disable=SC2034,SC2329
+repos() {
+    (
+        # shellcheck source=/dev/null
+        source "$SCRIPTS/update-repos.sh"
+        LACYLIGHTS_ROOT="$PI"
+        LOG_FILE="$STATE/update.log"
+        export STUB_STATE="$STATE" STUB_DIST="$DIST"
+        PATH="$BIN:$TOOLS"
+        eval "$(declare -f update_repo | sed '1s/update_repo/real_update_repo/')"
+        update_repo() {
+            if [ "$1" = "lacylights-rpi" ]; then
+                real_update_repo "$@"
+            else
+                echo "$1" >> "$STATE/order"
+            fi
+        }
+        cleanup_deprecated_mcp() { :; }
+        "$@"
+    )
+}
+
+stub_platform() {
+    printf '#!/bin/sh\necho "lacylights-rpi $*" >> "%s/order"\nexit %s\n' "$STATE" "$1" > "$SCRIPTS/update-platform.sh"
+    chmod +x "$SCRIPTS/update-platform.sh"
+}
+
+order() { tr '\n' ' ' < "$STATE/order"; }
+
+new_case update_repos_versions
+cp "$REPO_ROOT/scripts/update-repos.sh" "$SCRIPTS/update-repos.sh"
+json=$(repos main versions json 2>/dev/null)
+assert_eq "v0.2.23 v0.2.24" \
+    "$(echo "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin).get("lacylights-rpi", {}); print(d.get("installed"), d.get("latest"))')" \
+    "versions json reports the platform"
+assert_has "$(repos main versions 2>/dev/null)" "lacylights-rpi: v0.2.23 (latest: v0.2.24)" "versions text reports the platform"
+printf '[{"version": "%s"},\n {"version": "0.2.23"},\n {"version": "0.2.22"},\n {"version": "0.1.99"}]\n' \
+    "0.10.0" > "$DIST/versions.json"
+assert_eq "v0.10.0 v0.2.23 " "$(repos main available lacylights-rpi 2>/dev/null | tr '\n' ' ')" \
+    "available lists only releases that can update the platform"
+echo '[{"version": "0.2.22"}]' > "$DIST/versions.json"
+assert_eq "[]" "$(repos main available lacylights-rpi 2>/dev/null)" "available is empty when all are too old"
+
+new_case update_repos_update
+cp "$REPO_ROOT/scripts/update-repos.sh" "$SCRIPTS/update-repos.sh"
+stub_platform 0
+: > "$STATE/order"
+repos main update lacylights-rpi v0.2.24 >/dev/null 2>&1 || fail "update lacylights-rpi v0.2.24"
+repos main update lacylights-rpi >/dev/null 2>&1 || fail "update lacylights-rpi"
+assert_eq "lacylights-rpi v0.2.24 lacylights-rpi latest " "$(order)" "update runs update-platform.sh with the version"
+: > "$STATE/order"
+repos main update-all >/dev/null 2>&1 || fail "update-all"
+assert_eq "lacylights-fe lacylights-rpi latest lacylights-go " "$(order)" "update-all runs fe, platform, go"
+: > "$STATE/order"
+stub_platform 1
+RC=0
+repos main update-all >/dev/null 2>&1 || RC=$?
+assert_eq 1 "$RC" "update-all reports a platform failure"
+assert_eq "lacylights-fe lacylights-rpi latest lacylights-go " "$(order)" "a platform failure does not stop the go update"
+: > "$STATE/order"
+rm "$SCRIPTS/update-platform.sh"
+RC=0
+repos main update-all >/dev/null 2>&1 || RC=$?
+assert_eq 0 "$RC" "update-all still succeeds without update-platform.sh"
+assert_eq "lacylights-fe lacylights-go " "$(order)" "fe and go are updated"
+RC=0
+repos main update lacylights-rpi >/dev/null 2>&1 || RC=$?
+assert_eq 1 "$RC" "updating the platform without update-platform.sh fails"
+
+# --- Fresh install: setup/04 ---
+
+new_case setup_permissions
+mkdir -p "$CASE/repo/setup" "$CASE/stubs" "$CASE/etc/sudoers.d"
+cp -R "$REPO_ROOT/scripts" "$REPO_ROOT/config" "$REPO_ROOT/VERSION" "$CASE/repo/"
+sed -e "s|/opt/lacylights|$PI|g" -e "s|/etc/sudoers.d|$CASE/etc/sudoers.d|g" \
+    -e "s|/home/lacylights|$CASE/home|g" \
+    "$REPO_ROOT/setup/04-permissions-setup.sh" > "$CASE/repo/setup/04.sh"
+printf '#!/bin/sh\nexec "$@"\n' > "$CASE/stubs/sudo"
+for name in useradd groupadd usermod getent id visudo; do
+    printf '#!/bin/sh\nexit 0\n' > "$CASE/stubs/$name"
+done
+chmod +x "$CASE/stubs"/*
+rm -r "$PI"
+RC=0
+OUT=$(STUB_STATE="$STATE" PATH="$CASE/stubs:$BIN:$TOOLS" bash "$CASE/repo/setup/04.sh" 2>&1) || RC=$?
+assert_eq 0 "$RC" "setup/04 succeeds ($OUT)"
+for name in "${SCRIPTS_ALWAYS[@]}"; do
+    if [ -x "$SCRIPTS/$name" ]; then pass "installs $name"; else fail "installs $name"; fi
+done
+assert_eq "v$(cat "$REPO_ROOT/VERSION")" "$(content "$PLATFORM/.lacylights-version")" "writes the platform version"
+
+if [ "$FAILURES" -gt 0 ]; then
+    echo "$FAILURES check(s) failed" >&2
+    exit 1
+fi
+echo "all platform update tests passed"

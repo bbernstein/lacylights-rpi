@@ -86,6 +86,18 @@ else
     print_error "Warning: update-repos.sh not found at $REPO_DIR/scripts/update-repos.sh"
 fi
 
+# Scripts the backend needs to update itself and the platform
+for script in run-update.sh self-update.sh update-platform.sh; do
+    sudo cp "$REPO_DIR/scripts/$script" /opt/lacylights/scripts/
+    sudo chmod 755 "/opt/lacylights/scripts/$script"
+    sudo chown lacylights:lacylights "/opt/lacylights/scripts/$script"
+done
+
+# Record the installed platform version
+PLATFORM_VERSION=$(cat "$REPO_DIR/VERSION")
+sudo mkdir -p /opt/lacylights/platform
+echo "v${PLATFORM_VERSION#v}" | sudo tee /opt/lacylights/platform/.lacylights-version > /dev/null
+
 print_success "Application directories created"
 
 # Install sudoers file for WiFi management
