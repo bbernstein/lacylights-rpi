@@ -65,9 +65,15 @@ new config, the old one was put back; copies are in
 `/etc/nginx/<name>.bak-<date>_<time>`.
 
 An update that was cut off while changing nginx (power loss, reboot) is undone
-at the start of the next platform update. If nginx did not start after a power
-loss, the web interface is down, so run the update from a shell and then start
-nginx:
+at the start of the next platform update, which then carries on and installs
+the release as usual. Only a site file that still holds what the cut-off update
+was installing, or that is missing, is put back. A file you have changed since
+is kept, and the update page shows the "edited by hand" note. Running
+`scripts/deploy.sh` or `setup/06-nginx-setup.sh` successfully also clears the
+unfinished change.
+
+If nginx did not start after a power loss, the web interface is down, so run
+the update from a shell and then start nginx:
 
 ```bash
 sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi
@@ -77,9 +83,10 @@ sudo nginx -t && sudo systemctl start nginx
 ### "nginx-change is not valid" or a backup "is missing"
 
 `/opt/lacylights/platform/nginx-change` records an nginx change that did not
-finish. No platform update runs until it is settled. Check the nginx files by
-hand (`sudo nginx -t`, and compare them with the backups in `/etc/nginx/`),
-then remove the record:
+finish: the time stamp of the backups, and for each site the SHA-256 of the
+file that was being installed. No platform update runs until it is settled.
+Check the nginx files by hand (`sudo nginx -t`, and compare them with the
+backups in `/etc/nginx/`), then remove the record:
 
 ```bash
 sudo rm /opt/lacylights/platform/nginx-change

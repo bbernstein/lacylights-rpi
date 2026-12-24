@@ -493,6 +493,12 @@ if [ "$DEPLOY_BACKEND" = true ]; then
     print_success "Backend binary synced"
 fi
 
+# A platform update that was cut off left a record of its nginx change. This
+# run has installed and loaded its own config, so that record is out of date.
+settle_nginx_change() {
+    ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/nginx-change"
+}
+
 # Record the platform version this checkout comes from, but only when this run
 # also installed its nginx config (NGINX_DEPLOYED).
 record_platform_version() {
@@ -526,6 +532,7 @@ if [ -f "$LOCAL_DIR/nginx/lacylights" ]; then
         ssh "$PI_HOST" "sudo systemctl reload nginx"
         print_success "nginx reloaded"
         NGINX_DEPLOYED=true
+        settle_nginx_change
     else
         print_error "nginx configuration test failed"
         print_warning "Continuing with deployment, but nginx may not be configured correctly"

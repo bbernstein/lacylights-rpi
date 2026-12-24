@@ -111,6 +111,8 @@ fi
 # The platform (this repo's scripts and nginx config) is now installed
 PLATFORM_VERSION=$(cat "$REPO_DIR/VERSION")
 sudo mkdir -p /opt/lacylights/platform
+# An unfinished platform update is out of date: this config replaced its change
+sudo rm -f /opt/lacylights/platform/nginx-change
 echo "v${PLATFORM_VERSION#v}" | sudo tee /opt/lacylights/platform/.lacylights-version > /dev/null
 
 # Enable and start nginx

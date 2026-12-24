@@ -30,9 +30,10 @@ SCRIPTS_DIR="$LACYLIGHTS_ROOT/scripts"
 VERSION_FILE="$PLATFORM_DIR/.lacylights-version"
 NOTICE_FILE="$PLATFORM_DIR/notice"
 LOCK_FILE="$PLATFORM_DIR/.lock"
-# Present while an nginx change is unfinished: "<backup stamp> <site>..."
+# Present while an nginx change is unfinished:
+# "<backup stamp> <site>=<SHA-256 of the file being installed>..."
 STATE_FILE="$PLATFORM_DIR/nginx-change"
-STATE_PATTERN='^[0-9]{8}_[0-9]{6}( (lacylights|lacylights-captive)){1,2}$'
+STATE_PATTERN='^[0-9]{8}_[0-9]{6}( (lacylights|lacylights-captive)=[0-9a-f]{64}){1,2}$'
 
 # The same pattern as run-update.sh
 VERSION_PATTERN='^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$'
@@ -41,11 +42,15 @@ EDITED_NOTICE="nginx config was edited by hand and was not updated; see docs/TRO
 
 # Set by main and the functions it calls
 WORK_DIR=""
+TEMP_FILE=""
 TARGET_VERSION=""
 NOTICE=""
+RECOVERED=false
 
-say() { echo "platform update: $1"; }
-error() { echo "platform update ERROR: $1" >&2; }
+# Neither may stop anything: the terminal or the reader of a pipe can be gone,
+# and a rollback must still happen.
+say() { echo "platform update: $1" || true; }
+error() { echo "platform update ERROR: $1" >&2 || true; }
 
 require_root() { [ "$(id -u)" -eq 0 ]; }
 
@@ -196,27 +201,38 @@ validate_package() {
     done
 }
 
+# new_temp <destination>: an empty temp file next to the destination, named in
+# TEMP_FILE so that it can be removed if the update is interrupted.
+new_temp() {
+    TEMP_FILE=$(mktemp "$(dirname "$1")/.$(basename "$1").XXXXXX")
+}
+
+drop_temp() {
+    [ -z "$TEMP_FILE" ] || rm -f "$TEMP_FILE"
+    TEMP_FILE=""
+}
+
 # install_file <source> <destination> <mode> <owner>: write a temp file next to
 # the destination, then rename it over the destination.
 install_file() {
-    local tmp
-    tmp=$(mktemp "$(dirname "$2")/.$(basename "$2").XXXXXX") || return 1
-    if cp "$1" "$tmp" && chmod "$3" "$tmp" && chown "$4" "$tmp" && mv -f "$tmp" "$2"; then
+    new_temp "$2" || return 1
+    if cp "$1" "$TEMP_FILE" && chmod "$3" "$TEMP_FILE" && chown "$4" "$TEMP_FILE" && mv -f "$TEMP_FILE" "$2"; then
+        TEMP_FILE=""
         return 0
     fi
-    rm -f "$tmp"
+    drop_temp
     return 1
 }
 
 # restore_file <saved copy> <destination>: put a copy made with "cp -p" back,
 # keeping its mode and owner, again by rename.
 restore_file() {
-    local tmp
-    tmp=$(mktemp "$(dirname "$2")/.$(basename "$2").XXXXXX") || return 1
-    if cp -p "$1" "$tmp" && mv -f "$tmp" "$2"; then
+    new_temp "$2" || return 1
+    if cp -p "$1" "$TEMP_FILE" && mv -f "$TEMP_FILE" "$2"; then
+        TEMP_FILE=""
         return 0
     fi
-    rm -f "$tmp"
+    drop_temp
     return 1
 }
 
@@ -228,16 +244,70 @@ nginx_source() {
     esac
 }
 
+# The output of nginx and systemctl is captured, so that a lost terminal or
+# pipe cannot make them fail.
+test_nginx() {
+    local output
+    output=$(nginx -t 2>&1) && return 0
+    error "nginx -t failed: $output"
+    return 1
+}
+
 reload_nginx() {
+    local output
     systemctl is-active --quiet nginx || return 0
-    systemctl reload nginx
+    output=$(systemctl reload nginx 2>&1) && return 0
+    error "nginx reload failed: $output"
+    return 1
+}
+
+# roll_back_site <site> <hash of the file that was being installed> <stamp>:
+# put one site back, unless somebody has changed it since. Returns 1 when it
+# needs restoring and cannot be.
+roll_back_site() {
+    local name="$1" installed="$2" dest="$NGINX_DIR/sites-available/$1" current
+    local backup="$NGINX_DIR/$1.bak-$3"
+
+    if [ -L "$dest" ]; then
+        keep_edited_site "$name"
+        return 0
+    fi
+    if [ -e "$dest" ]; then
+        if [ -f "$backup" ] && cmp -s "$backup" "$dest"; then
+            return 0
+        fi
+        if ! current=$(sha256_of "$dest"); then
+            error "could not read the nginx site $name"
+            return 1
+        fi
+        if [ "$current" != "$installed" ]; then
+            keep_edited_site "$name"
+            return 0
+        fi
+    fi
+    if [ ! -f "$backup" ]; then
+        error "the backup $backup is missing; see docs/TROUBLESHOOTING.md"
+        return 1
+    fi
+    if ! restore_file "$backup" "$dest"; then
+        error "could not restore $name; copy $backup back by hand"
+        return 1
+    fi
+    say "restored the nginx site $name"
+}
+
+# A site changed by somebody else stays. The notice is written now, because
+# the run may not get as far as write_notice.
+keep_edited_site() {
+    say "the nginx site $1 was changed since, keeping it"
+    write_state "$NOTICE_FILE" "$EDITED_NOTICE" || error "could not write $NOTICE_FILE"
 }
 
 # roll_back_nginx: put back the sites named in the state file and load them.
-# The state file is removed only once every site is back, so a failure here is
-# retried by the next run. Returns 1 when a site could not be restored.
+# The state file is removed only once every site is settled, so a failure here
+# is retried by the next run. Returns 1 when that did not happen.
 roll_back_nginx() {
-    local change stamp name failed=0
+    local change entry failed=0
     local words=()
 
     change=$(cat "$STATE_FILE") || change=""
@@ -246,19 +316,8 @@ roll_back_nginx() {
         return 1
     fi
     read -r -a words <<< "$change"
-    stamp="${words[0]}"
-    for name in "${words[@]:1}"; do
-        if [ ! -f "$NGINX_DIR/$name.bak-$stamp" ]; then
-            error "the backup $NGINX_DIR/$name.bak-$stamp is missing; see docs/TROUBLESHOOTING.md"
-            return 1
-        fi
-    done
-
-    for name in "${words[@]:1}"; do
-        if ! restore_file "$NGINX_DIR/$name.bak-$stamp" "$NGINX_DIR/sites-available/$name"; then
-            error "could not restore $name; copy $NGINX_DIR/$name.bak-$stamp back by hand"
-            failed=1
-        fi
+    for entry in "${words[@]:1}"; do
+        roll_back_site "${entry%%=*}" "${entry#*=}" "${words[0]}" || failed=1
     done
     [ "$failed" -eq 0 ] || return 1
     sync
@@ -266,21 +325,34 @@ roll_back_nginx() {
 
     # "nginx -t" reads only the enabled sites: it does not check the captive
     # site unless that one is enabled.
-    if nginx -t && reload_nginx; then
-        say "the previous nginx config is back in place"
+    if test_nginx && reload_nginx; then
+        say "the nginx config is loaded again"
     else
-        error "nginx did not accept the restored config; check: sudo nginx -t"
+        error "nginx did not accept the config after the rollback; check: sudo nginx -t"
     fi
 }
 
 # on_signal <exit status>: undo an unfinished nginx change before leaving.
+# Nothing here may stop the rollback, least of all a failed write.
 on_signal() {
-    trap '' TERM INT HUP
+    set +e
+    trap '' TERM INT HUP PIPE
+    # After a hangup or a broken pipe nobody is reading. Write nowhere: a failed
+    # write can leave text behind that ends up in a later $(...) (bash 3.2).
+    case "$1" in
+        129 | 141) exec >/dev/null 2>&1 ;;
+    esac
     error "interrupted"
+    drop_temp
     if [ -e "$STATE_FILE" ]; then
-        roll_back_nginx || true
+        roll_back_nginx
     fi
     exit "$1"
+}
+
+cleanup() {
+    drop_temp
+    [ -z "$WORK_DIR" ] || rm -rf "$WORK_DIR"
 }
 
 # update_nginx <pkgdir>: replace the installed site configs that still match a
@@ -288,7 +360,7 @@ on_signal() {
 # Returns 1 only after a failed change, with the old files restored (or, if
 # that failed too, with the state file kept for the next run).
 update_nginx() {
-    local pkg="$1" name source dest stamp
+    local pkg="$1" name source dest stamp change sum
     local pending=()
 
     if ! command -v nginx >/dev/null 2>&1; then
@@ -322,7 +394,7 @@ update_nginx() {
 
     # This checks only the enabled sites: it does not cover the captive site
     # unless that one is enabled.
-    if ! nginx -t; then
+    if ! test_nginx; then
         NOTICE="nginx config test already fails, so nginx was left unchanged; see docs/TROUBLESHOOTING.md"
         return 0
     fi
@@ -338,7 +410,15 @@ update_nginx() {
     # From here until the new config is tested, the state file says how to
     # undo the change. The backups must be on disk before it names them.
     sync
-    if ! write_state "$STATE_FILE" "$stamp ${pending[*]}"; then
+    change="$stamp"
+    for name in "${pending[@]}"; do
+        if ! sum=$(sha256_of "$(nginx_source "$pkg" "$name")"); then
+            error "could not read the new nginx site $name"
+            return 1
+        fi
+        change="$change $name=$sum"
+    done
+    if ! write_state "$STATE_FILE" "$change"; then
         error "could not record the nginx change"
         return 1
     fi
@@ -353,7 +433,7 @@ update_nginx() {
         fi
     done
 
-    if ! nginx -t || ! reload_nginx; then
+    if ! test_nginx || ! reload_nginx; then
         error "nginx rejected the new config"
         roll_back_nginx || true
         return 1
@@ -402,9 +482,17 @@ install_scripts() {
     done
 }
 
-# write_state <file> <text>: a small root-owned file the backend can read.
+# write_state <file> <text>: a small root-owned file the backend can read,
+# written by rename.
 write_state() {
-    echo "$2" > "$WORK_DIR/state" && install_file "$WORK_DIR/state" "$1" 0644 root:root
+    new_temp "$1" || return 1
+    if echo "$2" > "$TEMP_FILE" && chmod 0644 "$TEMP_FILE" && chown root:root "$TEMP_FILE" &&
+        mv -f "$TEMP_FILE" "$1"; then
+        TEMP_FILE=""
+        return 0
+    fi
+    drop_temp
+    return 1
 }
 
 write_notice() {
@@ -432,22 +520,26 @@ main() {
     mkdir -p "$PLATFORM_DIR" || return 1
     take_lock || return 1
 
-    WORK_DIR=$(mktemp -d "$TMP_BASE/lacylights-platform.XXXXXX") || return 1
-    trap 'rm -rf "$WORK_DIR"' EXIT
+    trap cleanup EXIT
     trap 'on_signal 129' HUP
     trap 'on_signal 130' INT
+    trap 'on_signal 141' PIPE
     trap 'on_signal 143' TERM
+    WORK_DIR=$(mktemp -d "$TMP_BASE/lacylights-platform.XXXXXX") || return 1
     NOTICE=""
+    RECOVERED=false
 
     # Before anything else, also before "already at": undo a change that an
     # earlier run could not finish
     if [ -e "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; then
         say "an earlier nginx change did not finish, restoring the previous config"
         roll_back_nginx || return 1
+        # What is installed may no longer match the recorded version
+        RECOVERED=true
     fi
 
     resolve_version "$requested" || return 1
-    if [ "$(cat "$VERSION_FILE" 2>/dev/null)" = "$TARGET_VERSION" ]; then
+    if [ "$RECOVERED" = false ] && [ "$(cat "$VERSION_FILE" 2>/dev/null)" = "$TARGET_VERSION" ]; then
         say "already at $TARGET_VERSION"
         return 0
     fi
