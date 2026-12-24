@@ -41,6 +41,7 @@ LacyLights shipped. Everything else was updated. To move to the current config:
 3. Save the new file as `/etc/nginx/sites-available/lacylights` (with
    `sudo`), then check and load it:
    `sudo nginx -t && sudo systemctl reload nginx`
+4. Update again to clear the note.
 
 If you need to keep your changes, keep your file and copy over only what you
 want from the new one. Later platform updates will keep leaving it alone.
@@ -49,14 +50,17 @@ The captive portal file (`lacylights-captive`) is treated the same way.
 
 ### "nginx config test already fails" or nginx is missing
 
-Fix nginx first (`sudo nginx -t` shows the problem). The platform version is
-already recorded, so to apply the new nginx config afterwards, remove the
-record and update again:
+Fix nginx first (`sudo nginx -t` shows the problem), then update again. While
+the update page shows a note, an update to the installed version runs again, so
+it applies the new nginx config and clears the note:
 
 ```bash
-sudo rm /opt/lacylights/platform/.lacylights-version
 sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi
 ```
+
+If the note then says the nginx site file is missing, nginx was never set up
+for LacyLights on this Pi: run `setup/06-nginx-setup.sh` from the repository,
+then update once more to clear the note.
 
 ### The platform update failed
 

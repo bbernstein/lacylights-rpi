@@ -329,11 +329,12 @@ list_available_versions() {
             return
         fi
 
-        # Extract versions from the versions.json array
-        # Format: [{"version": "0.8.12", "isPrerelease": false, ...}, ...]
+        # Extract versions from versions.json
+        # go, fe-server: [{"version": "0.8.12", "isPrerelease": false, ...}, ...]
+        # rpi: {"component": "rpi", ..., "versions": [the same entries]}
         # Returns versions prefixed with 'v' for consistency
         local versions
-        versions=$(jq -r '.[] | "v" + .version' "$response_file" 2>/dev/null)
+        versions=$(jq -r 'if type == "array" then . else .versions end | .[] | "v" + .version' "$response_file" 2>/dev/null)
         rm -f "$response_file"
 
         if [ -n "$versions" ]; then

@@ -87,6 +87,8 @@ while [ $# -gt 0 ]; do
 done
 echo "$url" >> "$STUB_STATE/curl.log"
 file="$STUB_DIST/${url#https://dist.lacylights.com/releases/rpi/}"
+# Other components: <dist>/<component>/<file>
+case "$file" in */https://*) file="$STUB_DIST/${url#https://dist.lacylights.com/releases/}" ;; esac
 if [ ! -f "$file" ]; then
     [ "$code" = false ] || printf '404'
     exit 22
@@ -148,7 +150,14 @@ if [ -f "$STUB_STATE/signal-on-chown" ]; then
     esac
 fi
 if [ -f "$STUB_STATE/chown-fails" ]; then
-    case "$*" in *"$(cat "$STUB_STATE/chown-fails")"*) exit 1 ;; esac
+    case "$*" in *"$(cat "$STUB_STATE/chown-fails")"*)
+        if [ -f "$STUB_STATE/kill-reader-on-failure" ]; then
+            kill -9 "$(cat "$STUB_STATE/reader-pid")"
+            sleep 0.3
+        fi
+        exit 1
+        ;;
+    esac
 fi
 STUB
 # macOS has no flock(1). This stand-in takes a real flock(2) lock on the
@@ -316,6 +325,61 @@ assert_has "$OUT" "already at v0.2.24" "says it is already installed"
 assert_eq "$BEFORE" "$(snapshot)" "nothing is changed"
 assert_lacks "$(content "$STATE/curl.log")" ".tar.gz" "the archive is not downloaded"
 
+# The backend takes a replaced version file as the proof that this run
+# succeeded: every successful run rewrites it, a failed run never touches it
+identity_of() {
+    python3 -c 'import os, sys
+st = os.stat(sys.argv[1])
+print(st.st_ino, st.st_mtime_ns)' "$1"
+}
+record_current() {
+    echo "v0.2.24" > "$PLATFORM/.lacylights-version"
+    touch -t 202001010000 "$PLATFORM/.lacylights-version"
+    VERSION_BEFORE=$(identity_of "$PLATFORM/.lacylights-version")
+}
+assert_version_untouched() {
+    assert_eq "$VERSION_BEFORE" "$(identity_of "$PLATFORM/.lacylights-version")" "the version file is not touched"
+    assert_eq "v0.2.24" "$(content "$PLATFORM/.lacylights-version")" "and keeps its content"
+}
+
+new_case already_current_rewrites_the_version
+record_current
+run_update
+assert_eq 0 "$RC" "succeeds ($OUT)"
+assert_has "$OUT" "already at v0.2.24" "says it is already installed"
+if [ "${VERSION_BEFORE%% *}" != "$(inode_of "$PLATFORM/.lacylights-version")" ]; then
+    pass "the version file is replaced"
+else
+    fail "the version file is replaced"
+fi
+assert_eq "v0.2.24" "$(content "$PLATFORM/.lacylights-version")" "with the same version"
+assert_eq 644 "$(mode_of "$PLATFORM/.lacylights-version")" "and mode 644"
+
+new_case already_current_but_the_rewrite_fails
+record_current
+echo "/..lacylights-version." > "$STATE/chown-fails"
+run_update
+assert_eq 1 "$RC" "fails"
+assert_version_untouched
+
+# A notice makes the recorded version run again; here that run fails
+new_case failed_rerun_nginx_rejects_the_site
+record_current
+echo "left over" > "$PLATFORM/notice"
+echo "BROKEN" > "$PKG/config/nginx/sites-available/lacylights"
+publish 0.2.24
+run_update
+assert_eq 1 "$RC" "fails"
+assert_version_untouched
+
+new_case failed_rerun_download_fails
+record_current
+echo "left over" > "$PLATFORM/notice"
+rm "${DIST:?}"/*.tar.gz
+run_update
+assert_eq 1 "$RC" "fails"
+assert_version_untouched
+
 new_case bad_version_argument
 BEFORE=$(snapshot)
 run_update '1.2.3;id'
@@ -435,6 +499,23 @@ assert_eq 0 "$RC" "a later update succeeds ($OUT)"
 assert_eq "new main site" "$(content "$NGINX/sites-available/lacylights")" "site is replaced"
 assert_eq "<missing>" "$(content "$PLATFORM/notice")" "notice is removed on a clean run"
 
+# A notice means something was left undone: the same version is applied again
+new_case notice_cleared_by_updating_again_after_the_shipped_site
+echo "hand edited" > "$NGINX/sites-available/lacylights"
+run_update
+assert_installed
+run_update
+assert_eq 0 "$RC" "a second update succeeds ($OUT)"
+assert_eq "hand edited" "$(content "$NGINX/sites-available/lacylights")" "a still edited site is kept"
+assert_eq "$EDITED_NOTICE" "$(content "$PLATFORM/notice")" "and keeps its notice"
+echo "new main site" > "$NGINX/sites-available/lacylights"
+run_update
+assert_eq 0 "$RC" "succeeds after the shipped site is installed ($OUT)"
+assert_eq "<missing>" "$(content "$PLATFORM/notice")" "the notice is cleared"
+assert_eq "v0.2.24" "$(content "$PLATFORM/.lacylights-version")" "same version"
+run_update
+assert_has "$OUT" "already at v0.2.24" "without a notice there is nothing to do"
+
 new_case shipped_hash_of_another_site_does_not_count
 echo "old captive site" > "$NGINX/sites-available/lacylights"
 run_update
@@ -448,6 +529,11 @@ assert_installed
 assert_eq "old main site" "$(content "$NGINX/sites-available/lacylights")" "nginx is left alone"
 assert_has "$(content "$PLATFORM/notice")" "nginx config test already fails" "notice explains"
 assert_lacks "$(content "$STATE/calls.log")" "reload" "no reload"
+rm "${STATE:?}/nginx-broken"
+run_update
+assert_eq 0 "$RC" "updating again after nginx is repaired succeeds ($OUT)"
+assert_eq "new main site" "$(content "$NGINX/sites-available/lacylights")" "installs the new site"
+assert_eq "<missing>" "$(content "$PLATFORM/notice")" "and clears the notice"
 
 new_case nginx_absent
 mv "$BIN/nginx" "$WORK/nginx.stub"
@@ -456,6 +542,10 @@ mv "$WORK/nginx.stub" "$BIN/nginx"
 assert_installed
 assert_eq "old main site" "$(content "$NGINX/sites-available/lacylights")" "site is left alone"
 assert_has "$(content "$PLATFORM/notice")" "nginx is not installed" "notice explains"
+run_update
+assert_eq 0 "$RC" "updating again with nginx installed succeeds ($OUT)"
+assert_eq "new main site" "$(content "$NGINX/sites-available/lacylights")" "installs the new site"
+assert_eq "<missing>" "$(content "$PLATFORM/notice")" "and clears the notice"
 
 new_case site_file_absent
 rm "$NGINX/sites-available/lacylights"
@@ -746,6 +836,32 @@ run_update
 assert_eq 1 "$RC" "update fails"
 assert_eq "$BEFORE" "$(snapshot | grep -v etc/nginx)" "old scripts are back, the new one is removed, version unchanged"
 
+# The reader of the output is gone when a script fails to install: every old
+# script must be back before anything is written. "restore": one of the
+# restores fails too, which must not stop the others.
+for failing in install restore; do
+    new_case "script_install_fails_with_reader_gone_$failing"
+    reroot "$CASE/runner/update-platform.sh"
+    echo "/.self-update.sh." > "$STATE/chown-fails"
+    touch "$STATE/kill-reader-on-failure"
+    expected=$(snapshot | grep -v etc/nginx)
+    if [ "$failing" = restore ]; then
+        echo "previous/update-platform.sh $SCRIPTS" > "$STATE/cp-fails"
+        expected=$(echo "$expected" | grep -v 'scripts/update-platform.sh')
+    fi
+    mkfifo "$CASE/out"
+    cat "$CASE/out" >/dev/null &
+    echo "$!" > "$STATE/reader-pid"
+    # Or bash 3.2 reports the killed reader into the dead pipe and dies itself
+    disown
+    RC=0
+    signalled >"$CASE/out" 2>&1 || RC=$?
+    assert_eq 141 "$RC" "exits 141"
+    actual=$(snapshot | grep -v etc/nginx)
+    [ "$failing" = install ] || actual=$(echo "$actual" | grep -v 'scripts/update-platform.sh')
+    assert_eq "$expected" "$actual" "the old scripts are all back"
+done
+
 new_case replaces_itself_while_running
 reroot "$SCRIPTS/update-platform.sh"
 for _ in 1 2 3 4 5 6 7 8 9; do
@@ -881,6 +997,49 @@ assert_eq "v0.10.0 v0.2.23 " "$(repos main available lacylights-rpi 2>/dev/null 
     "available lists only releases that can update the platform"
 echo '[{"version": "0.2.22"}]' > "$DIST/versions.json"
 assert_eq "[]" "$(repos main available lacylights-rpi 2>/dev/null)" "available is empty when all are too old"
+
+# versions.json as published: a list for go and fe-server, and an object made by
+# release-index/generate.sh for rpi
+new_case update_repos_available_formats
+cp "$REPO_ROOT/scripts/update-repos.sh" "$SCRIPTS/update-repos.sh"
+mkdir -p "$DIST/go" "$DIST/fe-server"
+cat > "$DIST/go/versions.json" <<'JSON'
+[
+  {"version": "0.8.12", "url": "https://example.invalid/go-0.8.12", "isPrerelease": false},
+  {"version": "0.8.11", "url": "https://example.invalid/go-0.8.11", "isPrerelease": false}
+]
+JSON
+cp "$DIST/go/versions.json" "$DIST/fe-server/versions.json"
+cat > "$DIST/versions.json" <<'JSON'
+{
+  "component": "rpi",
+  "generated": "2026-12-24T00:00:00Z",
+  "count": 3,
+  "versions": [
+    {"version": "0.2.24", "url": "https://example.invalid/rpi-0.2.24", "isPrerelease": false},
+    {"version": "0.2.23", "url": "https://example.invalid/rpi-0.2.23", "isPrerelease": false},
+    {"version": "0.2.22", "url": "https://example.invalid/rpi-0.2.22", "isPrerelease": false}
+  ]
+}
+JSON
+available() { repos main available "$1" 2>/dev/null | tr '\n' ' '; }
+check_available() {
+    assert_eq "v0.2.24 v0.2.23 " "$(available lacylights-rpi)" "rpi object, $1"
+    assert_eq "v0.8.12 v0.8.11 " "$(available lacylights-go)" "go list, $1"
+    assert_eq "v0.8.12 v0.8.11 " "$(available lacylights-fe)" "fe list, $1"
+}
+check_available "without jq"
+if command -v jq >/dev/null 2>&1; then
+    ln -s "$(command -v jq)" "$TOOLS/jq"
+    check_available "with jq"
+    printf '[{"version": "0.2.24"}]\n' > "$DIST/versions.json"
+    assert_eq "v0.2.24 " "$(available lacylights-rpi)" "rpi list, with jq"
+    echo '{"component": "rpi", "count": 0, "versions": []}' > "$DIST/versions.json"
+    assert_eq "[] " "$(available lacylights-rpi)" "an empty rpi object, with jq"
+    rm "$TOOLS/jq"
+else
+    echo "  SKIPPED: the jq cases, jq is not installed on this machine"
+fi
 
 new_case update_repos_update
 cp "$REPO_ROOT/scripts/update-repos.sh" "$SCRIPTS/update-repos.sh"

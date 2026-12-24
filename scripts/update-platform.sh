@@ -447,7 +447,7 @@ update_nginx() {
 install_scripts() {
     local pkg="$1" name done_name previous="$WORK_DIR/previous"
     local names=(update-platform.sh update-repos.sh update-repos-wrapper.sh self-update.sh)
-    local installed=()
+    local installed=() lost=()
 
     for name in wifi-mode-check.sh gpio-button-monitor.sh; do
         if [ -f "$SCRIPTS_DIR/$name" ] && [ -f "$pkg/scripts/$name" ]; then
@@ -466,16 +466,19 @@ install_scripts() {
 
     for name in "${names[@]}"; do
         if ! install_file "$pkg/scripts/$name" "$SCRIPTS_DIR/$name" 0755 lacylights:lacylights; then
-            error "could not install $name, putting the previous scripts back"
+            # Nothing is written until the old scripts are back: with the reader
+            # of the output gone, a message would end the run
             # ${a[@]+...}: bash 3.2 rejects an empty array under "set -u"
             for done_name in ${installed[@]+"${installed[@]}"}; do
                 if [ -f "$previous/$done_name" ]; then
                     restore_file "$previous/$done_name" "$SCRIPTS_DIR/$done_name" ||
-                        error "could not restore $done_name"
+                        lost+=("$done_name")
                 else
                     rm -f "$SCRIPTS_DIR/$done_name"
                 fi
             done
+            error "could not install $name, putting the previous scripts back"
+            [ "${#lost[@]}" -eq 0 ] || error "could not restore ${lost[*]}"
             return 1
         fi
         installed+=("$name")
@@ -539,7 +542,13 @@ main() {
     fi
 
     resolve_version "$requested" || return 1
-    if [ "$RECOVERED" = false ] && [ "$(cat "$VERSION_FILE" 2>/dev/null)" = "$TARGET_VERSION" ]; then
+    # A notice means something was left undone, so the same version is applied
+    # again: that installs what can be installed now, and clears the notice
+    if [ "$RECOVERED" = false ] && [ ! -e "$NOTICE_FILE" ] &&
+        [ "$(cat "$VERSION_FILE" 2>/dev/null)" = "$TARGET_VERSION" ]; then
+        # Rewritten although it does not change: the backend takes a replaced
+        # version file as the proof that this run succeeded
+        write_state "$VERSION_FILE" "$TARGET_VERSION" || return 1
         say "already at $TARGET_VERSION"
         return 0
     fi
