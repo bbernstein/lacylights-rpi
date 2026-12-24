@@ -25,15 +25,20 @@ ssh pi@lacylights.local '~/lacylights-setup/utils/view-logs.sh -e'
 
 ## Platform Update Issues
 
-The log of every update is `/opt/lacylights/logs/update.log`.
+The output of a platform update started from the update page is in
+`/opt/lacylights/logs/update.log`. An update run from a shell prints to the
+terminal instead.
 
 ### "nginx config was edited by hand and was not updated"
 
-The platform update kept your nginx file because it does not match any version
-LacyLights shipped. Everything else was updated. To move to the current config:
+The platform update kept an nginx file because it does not match any version
+LacyLights shipped, or because it is a symbolic link. Everything else was
+updated. To move the main site to the current config:
 
 1. Find the installed version:
    `cat /opt/lacylights/platform/.lacylights-version`
+   If that file does not exist, run the update in step 5 first: it records the
+   version.
 2. Compare your file, `cat /etc/nginx/sites-available/lacylights`, with the one
    of that release. It is at
    `https://github.com/bbernstein/lacylights-rpi/blob/<version>/config/nginx/sites-available/lacylights`,
@@ -42,7 +47,8 @@ LacyLights shipped. Everything else was updated. To move to the current config:
 3. Keep a copy of your file outside `sites-available`:
    `sudo cp /etc/nginx/sites-available/lacylights /etc/nginx/lacylights.mine`
 4. Save the new file as `/etc/nginx/sites-available/lacylights` (with
-   `sudo`), then check and load it:
+   `sudo`). If that path is a symbolic link, remove the link first, so that a
+   regular file takes its place. Then check and load it:
    `sudo nginx -t && sudo systemctl reload nginx`
 5. Update again to clear the note. The update page offers no update to the
    version that is already installed, so run it on the Pi:
@@ -52,7 +58,11 @@ LacyLights shipped. Everything else was updated. To move to the current config:
 If you need to keep your changes, keep your file and copy over only what you
 want from the new one. Later platform updates will keep leaving it alone.
 
-The captive portal file (`lacylights-captive`) is treated the same way.
+The captive portal file is treated the same way, and causes the same note. On
+the Pi it is `/etc/nginx/sites-available/lacylights-captive`. In the repository
+it is `nginx/sites-available/lacylights-captive` (not under `config/`); take it
+from the same release tag. `sudo nginx -t` checks this file only while the site
+is enabled (linked in `/etc/nginx/sites-enabled/`).
 
 ### "nginx config test already fails" or nginx is missing
 

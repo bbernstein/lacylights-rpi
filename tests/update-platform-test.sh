@@ -22,6 +22,14 @@ SCRIPTS_ALWAYS=(update-platform.sh update-repos.sh update-repos-wrapper.sh self-
 
 # The three groups of cases share only what comes before the first of them, so
 # they run side by side, each in its own temp folder
+case "${TEST_GROUP:-}" in
+    "" | updater | interrupted | install) ;;
+    *)
+        echo "unknown TEST_GROUP '$TEST_GROUP' (use updater, interrupted or install)" >&2
+        exit 1
+        ;;
+esac
+
 if [ -z "${TEST_GROUP:-}" ]; then
     LOGS=$(mktemp -d)
     trap 'rm -rf "$LOGS"' EXIT
@@ -31,13 +39,17 @@ if [ -z "${TEST_GROUP:-}" ]; then
         TEST_GROUP="$group" "$BASH" "${BASH_SOURCE[0]}" > "$LOGS/$group" 2>&1 &
         pids+=("$!")
     done
-    status=0
+    failed=()
     for index in "${!groups[@]}"; do
-        wait "${pids[$index]}" || status=1
+        wait "${pids[$index]}" || failed+=("${groups[$index]}")
         cat "$LOGS/${groups[$index]}"
     done
-    [ "$status" -ne 0 ] || echo "all platform update tests passed"
-    exit "$status"
+    if [ "${#failed[@]}" -gt 0 ]; then
+        echo "platform update tests FAILED in group(s): ${failed[*]}" >&2
+        exit 1
+    fi
+    echo "all platform update tests passed"
+    exit 0
 fi
 
 FAILURES=0
