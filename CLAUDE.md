@@ -160,6 +160,7 @@ sudo journalctl -u lacylights -f   # Follow logs
 - The line `# supports: lacylights-rpi` in `run-update.sh` is read by the backend; do not change it.
 - Releases must hold the files that `validate_package` requires, including the `nginx/` folder.
 - The installed version is recorded by the updater, and by `setup/06-nginx-setup.sh` and `scripts/deploy.sh` only when the Pi holds every file an update would install from that checkout (`update-platform.sh list-files` and `record-version`). Otherwise, or when that fails, they remove the record and carry on. What an update installs is listed once, in the arrays at the top of `update-platform.sh`.
+- **Every script that changes one of those files removes the record first** (`setup/02`, `04`, `05-service-install-go`, `06` and `deploy.sh`); only `setup/06` and `deploy.sh` write it again. `update-platform.sh` is the exception: a failed update leaves the record alone, because the backend relies on that. A new script of this kind needs the removal and a case in `tests/update-platform-test.sh`.
 
 ## Testing Guidelines
 

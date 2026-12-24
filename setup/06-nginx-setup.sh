@@ -61,6 +61,9 @@ sudo systemctl stop nginx
 print_info "Installing LacyLights nginx configuration..."
 
 if [ -f "$REPO_DIR/config/nginx/sites-available/lacylights" ]; then
+    # No record while the files it describes change; missing is safe
+    sudo rm -f /opt/lacylights/platform/.lacylights-version ||
+        print_warning "Could not remove the platform version record"
     sudo cp "$REPO_DIR/config/nginx/sites-available/lacylights" \
         /etc/nginx/sites-available/lacylights
     print_success "Nginx configuration installed"
@@ -133,7 +136,8 @@ record_platform_version() {
         printf '%s\n' "$files" |
         sudo bash "$REPO_DIR/scripts/update-platform.sh" record-version "v${version#v}"
 }
-# Best effort: a missing record is safe, the next update installs everything
+# Best effort: a missing record is safe, the next update installs everything.
+# Removed again on failure: an update that held the lock may have written one.
 if ! record_platform_version; then
     print_warning "Could not record the platform version; a platform update installs everything and records it"
     sudo rm -f /opt/lacylights/platform/.lacylights-version ||

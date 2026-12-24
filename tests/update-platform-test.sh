@@ -20,6 +20,26 @@ SCRIPT="$REPO_ROOT/scripts/update-platform.sh"
 EDITED_NOTICE="nginx config was edited by hand and was not updated; see docs/TROUBLESHOOTING.md"
 SCRIPTS_ALWAYS=(update-platform.sh update-repos.sh update-repos-wrapper.sh self-update.sh run-update.sh)
 
+# The three groups of cases share only what comes before the first of them, so
+# they run side by side, each in its own temp folder
+if [ -z "${TEST_GROUP:-}" ]; then
+    LOGS=$(mktemp -d)
+    trap 'rm -rf "$LOGS"' EXIT
+    groups=(updater interrupted install)
+    pids=()
+    for group in "${groups[@]}"; do
+        TEST_GROUP="$group" "$BASH" "${BASH_SOURCE[0]}" > "$LOGS/$group" 2>&1 &
+        pids+=("$!")
+    done
+    status=0
+    for index in "${!groups[@]}"; do
+        wait "${pids[$index]}" || status=1
+        cat "$LOGS/${groups[$index]}"
+    done
+    [ "$status" -ne 0 ] || echo "all platform update tests passed"
+    exit "$status"
+fi
+
 FAILURES=0
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -122,6 +142,9 @@ STUB
 cat > "$BIN/systemctl" <<'STUB'
 #!/usr/bin/env bash
 echo "systemctl $*" >> "$STUB_STATE/calls.log"
+if [ "$*" = "start nginx" ] && [ -f "$STUB_STATE/record-appears" ]; then
+    echo "v9.0.0" > "$(cat "$STUB_STATE/record-appears")"
+fi
 case "$1" in
     is-active) [ ! -e "$STUB_STATE/nginx-inactive" ] ;;
     reload)
@@ -279,6 +302,7 @@ assert_refused() {
     assert_eq "" "$(ls -A "$CASE/tmp")" "temp folder is removed"
 }
 
+if [ "$TEST_GROUP" = updater ]; then
 # --- update-platform.sh ---
 
 new_case happy_path
@@ -584,6 +608,9 @@ for failure in test_fails_after_change reload_fails second_site_install_fails; d
     assert_eq "<missing>" "$(content "$PLATFORM/nginx-change")" "no unfinished nginx change is left"
 done
 
+fi
+
+if [ "$TEST_GROUP" = interrupted ]; then
 # --- Interrupted and unfinished nginx changes ---
 
 # signalled: update-platform.sh with its process ID known to the stubs, and
@@ -924,6 +951,9 @@ OUT=$(
 ) || RC=$?
 assert_eq 0 "$RC" "the real release tree passes validation ($OUT)"
 
+fi
+
+if [ "$TEST_GROUP" = install ]; then
 # --- run-update.sh ---
 
 new_case run_update_sh
@@ -1266,6 +1296,9 @@ while [ "$1" = "-o" ]; do shift 2; done
 shift
 command="$*"
 echo "ssh $command" >> "$STUB_STATE/deploy.log"
+if [ -f "$STUB_STATE/ssh-fails" ]; then
+    case "$command" in *"$(cat "$STUB_STATE/ssh-fails")"*) exit 1 ;; esac
+fi
 case "$command" in
     *"rm -f /opt/lacylights/platform/"*)
         [ ! -e "$STUB_STATE/remove-fails" ] || exit 255
@@ -1379,6 +1412,189 @@ assert_deploy_finished
 assert_not_recorded "the record is removed"
 assert_eq 0 "$(records)" "and nothing is compared"
 
+# --- The record is removed before anything it describes is changed ---
+
+# recorded_pi <name>: a Pi that matches the checkout and has a newer record
+recorded_pi() {
+    new_case "$1"
+    checkout
+    install_checkout
+    cp -R "$REPO_ROOT/systemd" "$REPO_ROOT/setup" "$CASE/repo/"
+    echo "v9.0.0" > "$PLATFORM/.lacylights-version"
+}
+assert_record_kept() {
+    assert_eq "v9.0.0" "$(content "$PLATFORM/.lacylights-version")" "$1"
+}
+
+# run_step <script in the fake checkout>: sets RC and OUT
+run_step() {
+    RC=0
+    OUT=$(STUB_STATE="$STATE" STUB_NGINX_DIR="$NGINX" PATH="$CASE/stubs:$BIN:$TOOLS" \
+        bash "$1" 2>&1) || RC=$?
+}
+reroot_setup() {
+    sed -e "s|/opt/lacylights|$PI|g" -e "s|/etc/nginx|$NGINX|g" -e "s|/etc/sudoers.d|$CASE/etc/sudoers.d|g" \
+        -e "s|/etc/systemd/system|$CASE/etc/systemd/system|g" -e "s|/home/lacylights|$CASE/home|g" \
+        -e "s|/tmp/lacylights-setup|$CASE/tmp|g"
+}
+# setup/02 changes the whole network: only its captive portal step is run
+setup02_captive() {
+    # SC2016: the lines are the composed script's own code
+    # shellcheck disable=SC2016
+    {
+        echo 'set -e'
+        echo "SETUP_DIR=$CASE/repo"
+        echo 'print_info() { echo "$1"; }; print_success() { echo "$1"; }; print_warning() { echo "$1"; }'
+        sed -n '/^# Install captive portal nginx configuration/,/^# Create pre-configured AP/p' \
+            "$REPO_ROOT/setup/02-network-setup.sh"
+    } | reroot_setup > "$CASE/repo/setup/02.sh"
+    run_step "$CASE/repo/setup/02.sh"
+}
+setup04() {
+    local name
+    for name in useradd groupadd usermod getent id visudo; do
+        printf '#!/bin/sh\nexit 0\n' > "$CASE/stubs/$name"
+    done
+    chmod +x "$CASE/stubs"/*
+    mkdir -p "$CASE/etc/sudoers.d"
+    reroot_setup < "$REPO_ROOT/setup/04-permissions-setup.sh" > "$CASE/repo/setup/04.sh"
+    run_step "$CASE/repo/setup/04.sh"
+}
+setup05() {
+    mkdir -p "$PI/backend" "$CASE/etc/systemd/system"
+    reroot_setup < "$REPO_ROOT/setup/05-service-install-go.sh" > "$CASE/repo/setup/05.sh"
+    run_step "$CASE/repo/setup/05.sh"
+}
+
+recorded_pi setup02_removes_the_record_first
+echo "lacylights-captive" > "$STATE/cp-fails"
+setup02_captive
+assert_eq 1 "$RC" "the captive site cannot be copied"
+assert_not_recorded "the record was removed before"
+
+recorded_pi setup04_from_an_older_checkout
+echo "# older" >> "$CASE/repo/scripts/update-repos.sh"
+setup04
+assert_eq 0 "$RC" "setup/04 succeeds ($OUT)"
+assert_not_recorded "a newer record does not survive"
+
+recorded_pi setup04_removes_the_record_first
+echo "update-repos.sh" > "$STATE/cp-fails"
+setup04
+assert_eq 1 "$RC" "a script cannot be copied"
+assert_not_recorded "the record was removed before"
+
+recorded_pi setup05_from_an_older_checkout
+echo "# older" >> "$CASE/repo/scripts/wifi-mode-check.sh"
+setup05
+assert_eq 0 "$RC" "setup/05-go succeeds ($OUT)"
+assert_not_recorded "a newer record does not survive"
+
+for script in wifi-mode-check.sh gpio-button-monitor.sh; do
+    # The case name must not hold the script name: the failing "cp" matches paths
+    recorded_pi "setup05_removes_the_record_first_${script%%-*}"
+    [ "$script" = wifi-mode-check.sh ] || rm "$CASE/repo/systemd/lacylights-wifi.service"
+    echo "$script" > "$STATE/cp-fails"
+    setup05
+    assert_eq 1 "$RC" "the script cannot be copied"
+    assert_not_recorded "the record was removed before"
+done
+
+recorded_pi setup05_that_changes_no_listed_file
+rm "$CASE/repo/systemd/lacylights-wifi.service" "$CASE/repo/systemd/lacylights-gpio.service"
+setup05
+assert_eq 0 "$RC" "setup/05-go succeeds ($OUT)"
+assert_record_kept "the record stays"
+
+recorded_pi setup05_that_exits_early
+rm "$CASE/repo/systemd/lacylights-go.service"
+setup05
+assert_eq 1 "$RC" "setup/05-go fails"
+assert_record_kept "the record stays"
+
+recorded_pi setup06_with_a_rejected_config
+touch "$STATE/nginx-broken"
+setup06
+assert_eq 1 "$RC" "setup/06 fails"
+assert_not_recorded "no record is left"
+
+recorded_pi setup06_removes_the_record_first
+echo "sites-available" > "$STATE/cp-fails"
+setup06
+assert_eq 1 "$RC" "the site cannot be copied"
+assert_not_recorded "the record was removed before"
+
+recorded_pi setup06_without_a_site_to_install
+rm "$CASE/repo/config/nginx/sites-available/lacylights"
+setup06
+assert_eq 1 "$RC" "setup/06 fails"
+assert_record_kept "nothing was changed, so the record stays"
+
+# A platform update that held the lock can write its record while setup/06 runs
+recorded_pi setup06_when_an_update_records_meanwhile
+echo "$PLATFORM/.lacylights-version" > "$STATE/record-appears"
+exec 8> "$PLATFORM/.lock"
+in_pi flock -n 8
+setup06
+exec 8>&-
+assert_eq 0 "$RC" "setup/06 succeeds ($OUT)"
+assert_not_recorded "that record is removed too"
+
+recorded_pi fresh_install_in_full
+rm -r "$PI" "$NGINX/sites-available/lacylights"
+setup02_captive
+assert_eq 0 "$RC" "setup/02 captive step ($OUT)"
+setup04
+assert_eq 0 "$RC" "setup/04 ($OUT)"
+setup05
+assert_eq 0 "$RC" "setup/05-go ($OUT)"
+setup06
+assert_eq 0 "$RC" "setup/06 ($OUT)"
+assert_eq "v$(content "$CASE/repo/VERSION")" "$(content "$PLATFORM/.lacylights-version")" \
+    "02, 04, 05 and 06 end with a record"
+
+# deploy_fails_at <name> <remote command that fails>
+deploy_fails_at() {
+    new_case "$1"
+    deploy_setup
+    install_checkout
+    echo "v9.0.0" > "$PLATFORM/.lacylights-version"
+    echo "$2" > "$STATE/ssh-fails"
+    deploy
+    assert_eq 1 "$RC" "deploy.sh fails"
+}
+deploy_fails_at deploy_whose_reload_fails "systemctl reload nginx"
+assert_not_recorded "no record is left"
+deploy_fails_at deploy_that_fails_writing_the_site "tee /etc/nginx/sites-available"
+assert_not_recorded "the record was removed before"
+deploy_fails_at deploy_that_fails_before_any_change "getent group"
+assert_record_kept "the record stays"
+
+new_case deploy_whose_script_copy_fails
+deploy_setup
+install_checkout
+# No nginx file: the scripts are then the first listed files that change
+rm "$CASE/repo/nginx/lacylights"
+printf '#!/bin/sh\ncase "$*" in *update-platform.sh*) exit 1 ;; esac\n' > "$CASE/deploy-bin/rsync"
+echo "v9.0.0" > "$PLATFORM/.lacylights-version"
+deploy --backend-only
+assert_eq 1 "$RC" "deploy.sh fails"
+assert_not_recorded "the record was removed before"
+
+# A new script that writes to a file a platform update installs must remove the
+# record first, and needs a case above that shows it does so in time
+writers=$(cd "$REPO_ROOT" && grep -lE '^[^#]*(/etc/nginx/sites-available/lacylights|/opt/lacylights/scripts/)' \
+    setup/*.sh scripts/deploy*.sh scripts/setup-*.sh scripts/migrate-to-go.sh install.sh | tr '\n' ' ')
+assert_eq "setup/02-network-setup.sh setup/04-permissions-setup.sh setup/05-service-install-go.sh\
+ setup/06-nginx-setup.sh scripts/deploy.sh " "$writers" "these are the scripts that name installed files"
+for script in $writers; do
+    if grep -q 'rm -f /opt/lacylights/platform/.lacylights-version' "$REPO_ROOT/$script"; then
+        pass "$script removes the record"
+    else
+        fail "$script removes the record"
+    fi
+done
+
 # --- deploy.sh, single functions ---
 
 # deploy_record <true|false> <VERSION content>: run deploy.sh's
@@ -1394,7 +1610,8 @@ deploy_record() {
 # shellcheck disable=SC2329,SC2031
 deploy_check() {
     OUT=$(
-        eval "$(sed -n '/^record_platform_version() {/,/^}/p' "$REPO_ROOT/scripts/deploy.sh")"
+        eval "$(sed -n -e '/^forget_platform_version() {/,/^}/p' \
+            -e '/^record_platform_version() {/,/^}/p' "$REPO_ROOT/scripts/deploy.sh")"
         print_info() { echo "$1"; }
         print_warning() { echo "WARNING $1"; }
         ssh() { STUB_STATE="$STATE" PATH="$CASE/stubs:$BIN:$TOOLS" /bin/sh -c "${2//\/opt\/lacylights/$PI}"; }
@@ -1499,8 +1716,9 @@ else
     fail "deploy.sh calls record_platform_version"
 fi
 
+fi
+
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES check(s) failed" >&2
     exit 1
 fi
-echo "all platform update tests passed"

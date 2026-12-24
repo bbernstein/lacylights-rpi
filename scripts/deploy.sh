@@ -500,6 +500,13 @@ settle_nginx_change() {
         print_warning "could not remove the record of an unfinished nginx change"
 }
 
+# No record while the files it describes change, and none after a failure.
+# A missing record is safe: the next platform update installs everything.
+forget_platform_version() {
+    ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/.lacylights-version" ||
+        print_warning "could not remove the recorded platform version"
+}
+
 # Record the platform version this checkout comes from, but only when the Pi
 # now holds everything a platform update would install from it. This script
 # does not install all of that, so the Pi is asked. Best effort: it never stops
@@ -516,13 +523,15 @@ record_platform_version() {
     else
         print_warning "the platform version could not be recorded"
     fi
-    ssh "$PI_HOST" "sudo rm -f /opt/lacylights/platform/.lacylights-version" ||
-        print_warning "could not remove the recorded platform version"
+    forget_platform_version
     print_info "A platform update installs everything and records it"
 }
 
 # Deploy system configuration files (nginx and frontend service)
 print_header "Deploying System Configuration"
+
+# Before the first change to a file that a platform update installs
+forget_platform_version
 
 # Deploy nginx configuration
 NGINX_DEPLOYED=false

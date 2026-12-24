@@ -32,16 +32,19 @@ The log of every update is `/opt/lacylights/logs/update.log`.
 The platform update kept your nginx file because it does not match any version
 LacyLights shipped. Everything else was updated. To move to the current config:
 
-1. Compare your file with the new one, which is at
-   `config/nginx/sites-available/lacylights` in the
-   [lacylights-rpi repository](https://github.com/bbernstein/lacylights-rpi):
-   `cat /etc/nginx/sites-available/lacylights`
-2. Keep a copy of your file outside `sites-available`:
+1. Find the installed version:
+   `cat /opt/lacylights/platform/.lacylights-version`
+2. Compare your file, `cat /etc/nginx/sites-available/lacylights`, with the one
+   of that release. It is at
+   `https://github.com/bbernstein/lacylights-rpi/blob/<version>/config/nginx/sites-available/lacylights`,
+   with `<version>` as printed (for example `v0.2.23`). Do not take it from the
+   default branch, which can be newer than your release: the note would stay.
+3. Keep a copy of your file outside `sites-available`:
    `sudo cp /etc/nginx/sites-available/lacylights /etc/nginx/lacylights.mine`
-3. Save the new file as `/etc/nginx/sites-available/lacylights` (with
+4. Save the new file as `/etc/nginx/sites-available/lacylights` (with
    `sudo`), then check and load it:
    `sudo nginx -t && sudo systemctl reload nginx`
-4. Update again to clear the note. The update page offers no update to the
+5. Update again to clear the note. The update page offers no update to the
    version that is already installed, so run it on the Pi:
    `sudo /opt/lacylights/scripts/update-repos.sh update lacylights-rpi`
    (**Update All** also does it, when another component has an update).

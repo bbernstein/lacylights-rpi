@@ -93,6 +93,9 @@ if [ -f "$REPO_DIR/systemd/lacylights-wifi.service" ]; then
 
     # Copy WiFi mode check script
     if [ -f "$REPO_DIR/scripts/wifi-mode-check.sh" ]; then
+        # No record while the files it describes change; missing is safe
+        sudo rm -f /opt/lacylights/platform/.lacylights-version ||
+            print_error "Could not remove the platform version record"
         sudo cp "$REPO_DIR/scripts/wifi-mode-check.sh" /opt/lacylights/scripts/wifi-mode-check.sh
         sudo chmod +x /opt/lacylights/scripts/wifi-mode-check.sh
         sudo chown lacylights:lacylights /opt/lacylights/scripts/wifi-mode-check.sh
@@ -115,6 +118,9 @@ if [ -f "$REPO_DIR/systemd/lacylights-gpio.service" ]; then
 
     # Copy GPIO button monitor script
     if [ -f "$REPO_DIR/scripts/gpio-button-monitor.sh" ]; then
+        # No record while the files it describes change; missing is safe
+        sudo rm -f /opt/lacylights/platform/.lacylights-version ||
+            print_error "Could not remove the platform version record"
         sudo cp "$REPO_DIR/scripts/gpio-button-monitor.sh" /opt/lacylights/scripts/gpio-button-monitor.sh
         sudo chmod +x /opt/lacylights/scripts/gpio-button-monitor.sh
         print_success "GPIO button monitor script installed"

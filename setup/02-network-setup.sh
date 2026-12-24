@@ -30,6 +30,10 @@ print_success() {
     echo -e "${GREEN}[SUCCESS]${NC} $1"
 }
 
+print_warning() {
+    echo -e "${YELLOW}[WARNING]${NC} $1"
+}
+
 print_error() {
     echo -e "${RED}[ERROR]${NC} $1"
 }
@@ -171,6 +175,9 @@ fi
 print_info "Installing captive portal nginx configuration..."
 CAPTIVE_NGINX="$SETUP_DIR/nginx/sites-available/lacylights-captive"
 if [ -f "$CAPTIVE_NGINX" ]; then
+    # No record while the files it describes change; missing is safe
+    sudo rm -f /opt/lacylights/platform/.lacylights-version ||
+        print_warning "Could not remove the platform version record"
     sudo cp "$CAPTIVE_NGINX" /etc/nginx/sites-available/lacylights-captive
     print_success "Captive portal nginx configuration installed"
     print_info "Note: This config will be activated automatically when AP mode is enabled"

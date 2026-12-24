@@ -33,6 +33,13 @@ would install from that checkout. Otherwise they remove the record and name the
 files that differ; the update page shows the version as unknown, and a platform
 update installs the rest. A failure to record does not stop either script.
 
+Every setup script that replaces one of those files removes the record first, so
+after running one of them, or after a deployment that stopped partway, the
+version shows as unknown until a platform update or a full setup records it.
+
+An update or deployment replaces the WiFi and button scripts but does not
+restart them: they take effect after a restart of the Pi (`sudo reboot`).
+
 From a shell on the Pi:
 
 ```bash
