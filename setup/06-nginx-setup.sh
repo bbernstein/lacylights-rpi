@@ -108,6 +108,11 @@ else
     exit 1
 fi
 
+# The platform (this repo's scripts and nginx config) is now installed
+PLATFORM_VERSION=$(cat "$REPO_DIR/VERSION")
+sudo mkdir -p /opt/lacylights/platform
+echo "v${PLATFORM_VERSION#v}" | sudo tee /opt/lacylights/platform/.lacylights-version > /dev/null
+
 # Enable and start nginx
 print_info "Enabling and starting nginx..."
 sudo systemctl enable nginx

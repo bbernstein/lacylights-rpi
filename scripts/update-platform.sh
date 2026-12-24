@@ -7,7 +7,9 @@
 #
 # Nothing installed is touched until the download has passed its checksum and
 # every file in it has been checked. An nginx file that was edited by hand is
-# left alone, and a new one that nginx rejects is put back.
+# left alone, and a new one that nginx rejects is put back. A change to nginx
+# is recorded in a state file until it has been tested, so a run that was cut
+# off (signal, reboot, power loss) is undone by the next one.
 #
 # This script replaces itself while it runs. That is safe because every file is
 # installed by rename, so bash keeps reading the old one.
@@ -28,10 +30,14 @@ SCRIPTS_DIR="$LACYLIGHTS_ROOT/scripts"
 VERSION_FILE="$PLATFORM_DIR/.lacylights-version"
 NOTICE_FILE="$PLATFORM_DIR/notice"
 LOCK_FILE="$PLATFORM_DIR/.lock"
+# Present while an nginx change is unfinished: "<backup stamp> <site>..."
+STATE_FILE="$PLATFORM_DIR/nginx-change"
+STATE_PATTERN='^[0-9]{8}_[0-9]{6}( (lacylights|lacylights-captive)){1,2}$'
 
 # The same pattern as run-update.sh
 VERSION_PATTERN='^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$'
 SUPPORT_MARKER="# supports: lacylights-rpi"
+EDITED_NOTICE="nginx config was edited by hand and was not updated; see docs/TROUBLESHOOTING.md"
 
 # Set by main and the functions it calls
 WORK_DIR=""
@@ -78,7 +84,7 @@ if value is not None:
 
 # download <url> <file>
 download() {
-    curl -fsSL --proto '=https' --connect-timeout 20 --max-time 300 -o "$2" "$1"
+    curl -fsSL --proto '=https' --connect-timeout 20 --max-time 60 -o "$2" "$1"
 }
 
 # resolve_version <version|latest>: fetch the release metadata into
@@ -132,7 +138,7 @@ fetch_package() {
         return 1
     fi
 
-    if ! mkdir "$WORK_DIR/pkg" || ! tar -xzf "$archive" -C "$WORK_DIR/pkg"; then
+    if ! mkdir "$WORK_DIR/pkg" || ! tar --no-same-owner -xzf "$archive" -C "$WORK_DIR/pkg"; then
         error "could not unpack the release archive"
         return 1
     fi
@@ -227,15 +233,39 @@ reload_nginx() {
     systemctl reload nginx
 }
 
-# restore_nginx <timestamp> <site>...: put the backed up sites back and load
-# them again.
-restore_nginx() {
-    local stamp="$1" name
-    shift
-    for name in "$@"; do
-        restore_file "$NGINX_DIR/$name.bak-$stamp" "$NGINX_DIR/sites-available/$name" ||
-            error "could not restore $name; copy $NGINX_DIR/$name.bak-$stamp back by hand"
+# roll_back_nginx: put back the sites named in the state file and load them.
+# The state file is removed only once every site is back, so a failure here is
+# retried by the next run. Returns 1 when a site could not be restored.
+roll_back_nginx() {
+    local change stamp name failed=0
+    local words=()
+
+    change=$(cat "$STATE_FILE") || change=""
+    if [[ ! "$change" =~ $STATE_PATTERN ]]; then
+        error "$STATE_FILE is not valid; see docs/TROUBLESHOOTING.md"
+        return 1
+    fi
+    read -r -a words <<< "$change"
+    stamp="${words[0]}"
+    for name in "${words[@]:1}"; do
+        if [ ! -f "$NGINX_DIR/$name.bak-$stamp" ]; then
+            error "the backup $NGINX_DIR/$name.bak-$stamp is missing; see docs/TROUBLESHOOTING.md"
+            return 1
+        fi
     done
+
+    for name in "${words[@]:1}"; do
+        if ! restore_file "$NGINX_DIR/$name.bak-$stamp" "$NGINX_DIR/sites-available/$name"; then
+            error "could not restore $name; copy $NGINX_DIR/$name.bak-$stamp back by hand"
+            failed=1
+        fi
+    done
+    [ "$failed" -eq 0 ] || return 1
+    sync
+    rm -f "$STATE_FILE" || return 1
+
+    # "nginx -t" reads only the enabled sites: it does not check the captive
+    # site unless that one is enabled.
     if nginx -t && reload_nginx; then
         say "the previous nginx config is back in place"
     else
@@ -243,9 +273,20 @@ restore_nginx() {
     fi
 }
 
+# on_signal <exit status>: undo an unfinished nginx change before leaving.
+on_signal() {
+    trap '' TERM INT HUP
+    error "interrupted"
+    if [ -e "$STATE_FILE" ]; then
+        roll_back_nginx || true
+    fi
+    exit "$1"
+}
+
 # update_nginx <pkgdir>: replace the installed site configs that still match a
 # version LacyLights shipped. Sets NOTICE when a site is left as it is.
-# Returns 1 only after a failed change, with the old files restored.
+# Returns 1 only after a failed change, with the old files restored (or, if
+# that failed too, with the state file kept for the next run).
 update_nginx() {
     local pkg="$1" name source dest stamp
     local pending=()
@@ -254,7 +295,8 @@ update_nginx() {
         NOTICE="nginx is not installed, so its config was not updated"
         return 0
     fi
-    if [ ! -f "$NGINX_DIR/sites-available/lacylights" ]; then
+    dest="$NGINX_DIR/sites-available/lacylights"
+    if [ ! -f "$dest" ] && [ ! -L "$dest" ]; then
         NOTICE="nginx site file is missing, so the nginx config was not updated"
         return 0
     fi
@@ -262,16 +304,24 @@ update_nginx() {
     for name in lacylights lacylights-captive; do
         source=$(nginx_source "$pkg" "$name")
         dest="$NGINX_DIR/sites-available/$name"
-        { [ -f "$dest" ] && [ -f "$source" ]; } || continue
+        [ -f "$source" ] || continue
+        # A link was put there by hand: replacing it would drop the link
+        if [ -L "$dest" ]; then
+            NOTICE="$EDITED_NOTICE"
+            continue
+        fi
+        [ -f "$dest" ] || continue
         cmp -s "$source" "$dest" && continue
         if ! grep -qxF "$(sha256_of "$dest")  $name" "$pkg/config/nginx/shipped.sha256"; then
-            NOTICE="nginx config was edited by hand and was not updated; see docs/TROUBLESHOOTING.md"
+            NOTICE="$EDITED_NOTICE"
             continue
         fi
         pending+=("$name")
     done
     [ "${#pending[@]}" -gt 0 ] || return 0
 
+    # This checks only the enabled sites: it does not cover the captive site
+    # unless that one is enabled.
     if ! nginx -t; then
         NOTICE="nginx config test already fails, so nginx was left unchanged; see docs/TROUBLESHOOTING.md"
         return 0
@@ -285,20 +335,31 @@ update_nginx() {
         fi
     done
 
+    # From here until the new config is tested, the state file says how to
+    # undo the change. The backups must be on disk before it names them.
+    sync
+    if ! write_state "$STATE_FILE" "$stamp ${pending[*]}"; then
+        error "could not record the nginx change"
+        return 1
+    fi
+    sync
+
     for name in "${pending[@]}"; do
         say "updating the nginx site $name (backup: $NGINX_DIR/$name.bak-$stamp)"
         if ! install_file "$(nginx_source "$pkg" "$name")" "$NGINX_DIR/sites-available/$name" 0644 root:root; then
             error "could not install the nginx site $name"
-            restore_nginx "$stamp" "${pending[@]}"
+            roll_back_nginx || true
             return 1
         fi
     done
 
     if ! nginx -t || ! reload_nginx; then
         error "nginx rejected the new config"
-        restore_nginx "$stamp" "${pending[@]}"
+        roll_back_nginx || true
         return 1
     fi
+    sync
+    rm -f "$STATE_FILE"
 }
 
 # install_scripts <pkgdir>: install the scripts, all or none. run-update.sh is
@@ -373,7 +434,17 @@ main() {
 
     WORK_DIR=$(mktemp -d "$TMP_BASE/lacylights-platform.XXXXXX") || return 1
     trap 'rm -rf "$WORK_DIR"' EXIT
+    trap 'on_signal 129' HUP
+    trap 'on_signal 130' INT
+    trap 'on_signal 143' TERM
     NOTICE=""
+
+    # Before anything else, also before "already at": undo a change that an
+    # earlier run could not finish
+    if [ -e "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; then
+        say "an earlier nginx change did not finish, restoring the previous config"
+        roll_back_nginx || return 1
+    fi
 
     resolve_version "$requested" || return 1
     if [ "$(cat "$VERSION_FILE" 2>/dev/null)" = "$TARGET_VERSION" ]; then
@@ -386,7 +457,9 @@ main() {
     update_nginx "$WORK_DIR/pkg" || return 1
     install_scripts "$WORK_DIR/pkg" || return 1
     write_notice || return 1
-    # Last: the version is recorded only when everything above worked
+    # Last: the version is recorded only when everything above worked and is
+    # on disk
+    sync
     write_state "$VERSION_FILE" "$TARGET_VERSION" || return 1
     say "updated to $TARGET_VERSION"
 }

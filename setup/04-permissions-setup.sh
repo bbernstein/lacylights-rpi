@@ -93,11 +93,6 @@ for script in run-update.sh self-update.sh update-platform.sh; do
     sudo chown lacylights:lacylights "/opt/lacylights/scripts/$script"
 done
 
-# Record the installed platform version
-PLATFORM_VERSION=$(cat "$REPO_DIR/VERSION")
-sudo mkdir -p /opt/lacylights/platform
-echo "v${PLATFORM_VERSION#v}" | sudo tee /opt/lacylights/platform/.lacylights-version > /dev/null
-
 print_success "Application directories created"
 
 # Install sudoers file for WiFi management

@@ -64,8 +64,8 @@ sha_of() {
 TOOLS="$WORK/tools"
 BIN="$WORK/bin"
 mkdir -p "$TOOLS" "$BIN"
-for tool in awk basename cat chmod cmp cp date dirname env find grep gzip head id \
-    ln ls mkdir mktemp mv perl python3 rm sed sha256sum shasum sleep sort stat tail tar tee tr wc; do
+for tool in awk basename cat chmod cmp cp cut date dirname env find grep gzip head id \
+    ln ls mkdir mktemp mv perl python3 rm sed sha256sum shasum sleep sort stat sync tail tar tee tr wc; do
     path=$(command -v "$tool" || true)
     [ -z "$path" ] || ln -s "$path" "$TOOLS/$tool"
 done
@@ -74,6 +74,7 @@ ln -s "$BASH" "$TOOLS/bash"
 
 cat > "$BIN/curl" <<'STUB'
 #!/usr/bin/env bash
+echo "$*" >> "$STUB_STATE/curl.args"
 out="" url="" code=false
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -97,6 +98,13 @@ cat > "$BIN/nginx" <<'STUB'
 #!/usr/bin/env bash
 # "nginx -t" fails when a site holds the word BROKEN or the test says so.
 echo "nginx $*" >> "$STUB_STATE/calls.log"
+# A test may signal the update while it checks a newly installed site
+if [ "$1" = "-t" ] && [ -f "$STUB_STATE/signal-on-test" ] &&
+    ! grep -qx "old main site" "$STUB_NGINX_DIR/sites-available/lacylights"; then
+    signal=$(cat "$STUB_STATE/signal-on-test")
+    rm "${STUB_STATE:?}/signal-on-test"
+    kill -"$signal" "$PPID"
+fi
 [ ! -e "$STUB_STATE/nginx-broken" ] || exit 1
 ! grep -q BROKEN "$STUB_NGINX_DIR"/sites-available/* 2>/dev/null
 STUB
@@ -113,6 +121,15 @@ case "$1" in
         ;;
 esac
 STUB
+# SC2016: the single-quoted lines are the stub's own code.
+# shellcheck disable=SC2016
+{
+    echo '#!/usr/bin/env bash'
+    echo 'if [ -f "${STUB_STATE:-/nonexistent}/cp-fails" ]; then'
+    echo '    case "$*" in *"$(cat "$STUB_STATE/cp-fails")"*) exit 1 ;; esac'
+    echo 'fi'
+    echo "exec \"$(command -v cp)\" \"\$@\""
+} > "$BIN/cp"
 cat > "$BIN/chown" <<'STUB'
 #!/usr/bin/env bash
 echo "chown $*" >> "$STUB_STATE/calls.log"
@@ -252,6 +269,9 @@ calls=$(content "$STATE/calls.log")
 assert_has "$calls" "chown lacylights:lacylights $SCRIPTS/.run-update.sh." "scripts are owned by lacylights"
 assert_has "$calls" "chown root:root $NGINX/sites-available/.lacylights." "site is owned by root"
 assert_has "$calls" "systemctl reload nginx" "nginx is reloaded"
+assert_eq "" "$(grep -v -- '--proto =https' "$STATE/curl.args" || true)" "every download is https only"
+assert_eq "" "$(grep -v -- '--max-time 60 ' "$STATE/curl.args" || true)" "every download is limited to 60 seconds"
+assert_eq "<missing>" "$(content "$PLATFORM/nginx-change")" "no unfinished nginx change is left"
 assert_lacks "$calls" "restart" "nginx is never restarted"
 assert_eq "old main site" "$(cat "$NGINX"/lacylights.bak-*)" "old site is backed up outside sites-available"
 assert_eq "<missing>" "$(content "$PLATFORM/notice")" "no notice"
@@ -362,6 +382,29 @@ BEFORE=$(snapshot)
 run_update
 assert_refused "config/nginx"
 
+for rel in scripts/wifi-mode-check.sh nginx/sites-available/lacylights-captive; do
+    new_case "symlinked_optional_${rel##*/}"
+    rm "${PKG:?}/${rel:?}"
+    ln -s /etc/hosts "$PKG/$rel"
+    publish 0.2.24
+    BEFORE=$(snapshot)
+    run_update
+    assert_refused "$rel in the release is not a regular file"
+done
+
+for name in lacylights lacylights-captive; do
+    new_case "symlinked_site_$name"
+    echo "old captive site" > "$NGINX/sites-available/lacylights-captive"
+    # The content matches a shipped version: the link alone marks it as edited
+    mv "$NGINX/sites-available/$name" "$CASE/own-$name"
+    ln -s "$CASE/own-$name" "$NGINX/sites-available/$name"
+    run_update
+    assert_installed
+    if [ -L "$NGINX/sites-available/$name" ]; then pass "the link is kept"; else fail "the link is kept"; fi
+    assert_has "$(content "$CASE/own-$name")" "old " "its target is untouched"
+    assert_eq "$EDITED_NOTICE" "$(content "$PLATFORM/notice")" "notice explains"
+done
+
 new_case edited_nginx_is_kept_then_notice_cleared
 echo "hand edited" > "$NGINX/sites-available/lacylights"
 echo "old captive site" > "$NGINX/sites-available/lacylights-captive"
@@ -432,10 +475,100 @@ for failure in test_fails_after_change reload_fails second_site_install_fails; d
     assert_eq "old main site" "$(content "$NGINX/sites-available/lacylights")" "main site is restored byte for byte"
     assert_eq "old captive site" "$(content "$NGINX/sites-available/lacylights-captive")" "captive site is restored"
     assert_eq "$BEFORE" "$(snapshot | grep -v '\.bak-')" "scripts and version file are untouched"
-    if [ "$failure" != second_site_install_fails ]; then
-        last=$(grep -E '^(nginx -t|systemctl reload)' "$STATE/calls.log" | tail -n 2 | tr '\n' ' ')
-        assert_eq "nginx -t systemctl reload nginx " "$last" "the restored config is tested and reloaded"
-    fi
+    last=$(grep -E '^(nginx -t|systemctl reload)' "$STATE/calls.log" | tail -n 2 | tr '\n' ' ')
+    assert_eq "nginx -t systemctl reload nginx " "$last" "the restored config is tested and reloaded"
+    assert_eq "<missing>" "$(content "$PLATFORM/nginx-change")" "no unfinished nginx change is left"
+done
+
+# --- Interrupted and unfinished nginx changes ---
+
+# interrupted_case <name> <signal>: a release whose site nginx rejects, and the
+# signal sent to the update while nginx is checking it.
+interrupted_case() {
+    new_case "$1"
+    echo "BROKEN" > "$PKG/config/nginx/sites-available/lacylights"
+    publish 0.2.24
+    echo "$2" > "$STATE/signal-on-test"
+    BEFORE=$(snapshot)
+    reroot "$CASE/runner/update-platform.sh"
+    RC=0
+    # A test run in the background starts with SIGINT ignored, and bash cannot
+    # trap a signal that was ignored when it started.
+    # shellcheck disable=SC2016
+    OUT=$(in_pi perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' \
+        bash "$CASE/runner/update-platform.sh" 2>&1) || RC=$?
+}
+
+assert_old_site() {
+    assert_eq "old main site" "$(content "$NGINX/sites-available/lacylights")" "$1"
+}
+
+for signal in TERM:143 INT:130 HUP:129; do
+    interrupted_case "interrupted_by_${signal%:*}" "${signal%:*}"
+    assert_eq "${signal#*:}" "$RC" "exits with 128 plus the signal number"
+    assert_old_site "the old site is put back at once"
+    assert_eq "$BEFORE" "$(snapshot | grep -v '\.bak-')" "scripts and version are untouched"
+    assert_eq "" "$(ls -A "$CASE/tmp")" "temp folder is removed"
+done
+
+interrupted_case killed_then_run_again KILL
+assert_eq 137 "$RC" "the first run is killed"
+assert_eq "BROKEN" "$(content "$NGINX/sites-available/lacylights")" "the unchecked site is left on disk"
+assert_has "$(content "$PLATFORM/nginx-change")" " lacylights" "the unfinished change is recorded"
+run_update
+assert_eq 1 "$RC" "the second run fails on the rejected site"
+assert_has "$OUT" "did not finish" "says an earlier change is being undone"
+assert_has "${OUT#*did not finish}" "downloading" "restores before the normal flow"
+assert_old_site "the old site is back"
+assert_eq "$BEFORE" "$(snapshot | grep -v '\.bak-')" "nothing is recorded"
+
+interrupted_case killed_then_version_already_recorded KILL
+echo "v0.2.24" > "$PLATFORM/.lacylights-version"
+run_update
+assert_eq 0 "$RC" "succeeds"
+assert_has "$OUT" "already at v0.2.24" "the version is already recorded"
+assert_old_site "the old site is put back first"
+assert_eq "<missing>" "$(content "$PLATFORM/nginx-change")" "the change is settled"
+
+new_case restore_fails_then_runs_again
+echo "BROKEN" > "$PKG/config/nginx/sites-available/lacylights"
+publish 0.2.24
+echo "-p $NGINX/lacylights.bak-" > "$STATE/cp-fails"
+run_update
+assert_eq 1 "$RC" "update fails"
+assert_eq "BROKEN" "$(content "$NGINX/sites-available/lacylights")" "the site could not be restored"
+assert_has "$(content "$PLATFORM/nginx-change")" " lacylights" "the change stays recorded"
+rm "${STATE:?}/curl.log"
+# Even with the target version recorded, an unfinished change comes first
+echo "v0.2.24" > "$PLATFORM/.lacylights-version"
+run_update
+assert_eq 1 "$RC" "the next run fails while the restore fails"
+assert_has "$OUT" "could not restore lacylights" "says why"
+assert_has "$(content "$PLATFORM/nginx-change")" " lacylights" "the change is still recorded"
+assert_eq "<missing>" "$(content "$STATE/curl.log")" "nothing else is done"
+mv "$NGINX"/lacylights.bak-* "$CASE/saved-backup"
+rm "${STATE:?}/cp-fails"
+run_update
+assert_eq 1 "$RC" "fails when the backup is missing"
+assert_has "$OUT" "is missing" "says why"
+assert_has "$(content "$PLATFORM/nginx-change")" " lacylights" "the change is still recorded"
+change=$(content "$PLATFORM/nginx-change")
+mv "$CASE/saved-backup" "$NGINX/lacylights.bak-${change%% *}"
+run_update
+assert_eq 0 "$RC" "succeeds once the backup can be restored ($OUT)"
+assert_old_site "the old site is back"
+assert_eq "<missing>" "$(content "$PLATFORM/nginx-change")" "the change is settled"
+
+number=0
+for bad in "" "garbage" "20261224_101010" "20261224_101010 ../x" "20261224_101010 default" \
+    "2026_1 lacylights" $'20261224_101010 lacylights\nlacylights'; do
+    number=$((number + 1))
+    new_case "invalid_state_file_$number"
+    echo "$bad" > "$PLATFORM/nginx-change"
+    BEFORE=$(snapshot)
+    run_update
+    assert_refused "is not valid"
+    assert_eq "<missing>" "$(content "$STATE/curl.log")" "nothing is requested"
 done
 
 new_case script_install_fails_midway
@@ -539,7 +672,8 @@ fi
 # repos <command...>: run update-repos.sh functions re-rooted on this case,
 # with the fe and go updates replaced by a record of the call.
 # SC2034, SC2329: the sourced script reads LOG_FILE and calls the replacements.
-# shellcheck disable=SC2034,SC2329
+# SC2030: PATH is meant to stay inside the subshell.
+# shellcheck disable=SC2034,SC2329,SC2030
 repos() {
     (
         # shellcheck source=/dev/null
@@ -557,6 +691,7 @@ repos() {
             fi
         }
         cleanup_deprecated_mcp() { :; }
+        is_root() { [ ! -e "$STATE/not-root" ]; }
         "$@"
     )
 }
@@ -599,7 +734,17 @@ repos main update-all >/dev/null 2>&1 || RC=$?
 assert_eq 1 "$RC" "update-all reports a platform failure"
 assert_eq "lacylights-fe lacylights-rpi latest lacylights-go " "$(order)" "a platform failure does not stop the go update"
 : > "$STATE/order"
-rm "$SCRIPTS/update-platform.sh"
+stub_platform 1
+touch "$STATE/not-root"
+: > "$STATE/order"
+RC=0
+out=$(repos main update-all 2>&1) || RC=$?
+assert_eq 0 "$RC" "update-all without root does not fail because of the platform"
+assert_eq "lacylights-fe lacylights-go " "$(order)" "without root only fe and go are updated"
+assert_has "$out" "skipping lacylights-rpi" "without root the platform skip is reported"
+rm "${STATE:?}/not-root"
+: > "$STATE/order"
+rm "${SCRIPTS:?}/update-platform.sh"
 RC=0
 repos main update-all >/dev/null 2>&1 || RC=$?
 assert_eq 0 "$RC" "update-all still succeeds without update-platform.sh"
@@ -628,7 +773,74 @@ assert_eq 0 "$RC" "setup/04 succeeds ($OUT)"
 for name in "${SCRIPTS_ALWAYS[@]}"; do
     if [ -x "$SCRIPTS/$name" ]; then pass "installs $name"; else fail "installs $name"; fi
 done
-assert_eq "v$(cat "$REPO_ROOT/VERSION")" "$(content "$PLATFORM/.lacylights-version")" "writes the platform version"
+assert_eq "<missing>" "$(content "$PLATFORM/.lacylights-version")" \
+    "setup/04 records no version: nginx is not installed yet"
+
+# --- Fresh install: setup/06 ---
+
+# run_setup06 <VERSION content>: sets RC and OUT.
+run_setup06() {
+    mkdir -p "$CASE/repo/setup" "$CASE/stubs" "$NGINX/sites-enabled"
+    cp -R "$REPO_ROOT/config" "$CASE/repo/"
+    echo "$1" > "$CASE/repo/VERSION"
+    sed -e "s|/opt/lacylights|$PI|g" -e "s|/etc/nginx|$NGINX|g" \
+        "$REPO_ROOT/setup/06-nginx-setup.sh" > "$CASE/repo/setup/06.sh"
+    printf '#!/bin/sh\nexec "$@"\n' > "$CASE/stubs/sudo"
+    chmod +x "$CASE/stubs/sudo"
+    rm -f "${PLATFORM:?}/.lacylights-version"
+    RC=0
+    OUT=$(STUB_STATE="$STATE" STUB_NGINX_DIR="$NGINX" PATH="$CASE/stubs:$BIN:$TOOLS" \
+        bash "$CASE/repo/setup/06.sh" 2>&1) || RC=$?
+}
+
+new_case setup_nginx
+for written in 0.2.23 v0.2.23; do
+    run_setup06 "$written"
+    assert_eq 0 "$RC" "setup/06 succeeds ($OUT)"
+    assert_eq "v0.2.23" "$(content "$PLATFORM/.lacylights-version")" "setup/06 records v0.2.23 for '$written'"
+done
+touch "$STATE/nginx-broken"
+run_setup06 0.2.23
+assert_eq 1 "$RC" "setup/06 fails on a rejected config"
+assert_eq "<missing>" "$(content "$PLATFORM/.lacylights-version")" "no version is recorded then"
+
+# --- deploy.sh ---
+
+# deploy_record <true|false> <VERSION content>: run deploy.sh's
+# record_platform_version with ssh replaced by a local shell on the fake Pi.
+# SC2329, SC2031: the replacements are called by the function under test, and
+# PATH is read, not lost.
+# shellcheck disable=SC2329,SC2031
+deploy_record() {
+    echo "$2" > "$CASE/repo/VERSION"
+    rm -f "${PLATFORM:?}/.lacylights-version"
+    OUT=$(
+        eval "$(sed -n '/^record_platform_version() {/,/^}/p' "$REPO_ROOT/scripts/deploy.sh")"
+        print_info() { echo "$1"; }
+        print_warning() { echo "WARNING $1"; }
+        ssh() { PATH="$CASE/stubs:$PATH" sh -c "${2//\/opt\/lacylights/$PI}"; }
+        # shellcheck disable=SC2034
+        NGINX_DEPLOYED="$1" LOCAL_DIR="$CASE/repo" PI_HOST=pi.invalid
+        record_platform_version 2>&1
+    ) || fail "record_platform_version runs ($OUT)"
+}
+
+new_case deploy_version
+mkdir -p "$CASE/repo" "$CASE/stubs"
+printf '#!/bin/sh\nexec "$@"\n' > "$CASE/stubs/sudo"
+chmod +x "$CASE/stubs/sudo"
+for written in 0.2.23 v0.2.23; do
+    deploy_record true "$written"
+    assert_eq "v0.2.23" "$(content "$PLATFORM/.lacylights-version")" "deploy records v0.2.23 for '$written'"
+done
+deploy_record false 0.2.23
+assert_eq "<missing>" "$(content "$PLATFORM/.lacylights-version")" "nothing is recorded when nginx failed"
+assert_has "$OUT" "WARNING" "and it says so"
+if grep -qE '^ +record_platform_version$' "$REPO_ROOT/scripts/deploy.sh"; then
+    pass "deploy.sh calls record_platform_version"
+else
+    fail "deploy.sh calls record_platform_version"
+fi
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "$FAILURES check(s) failed" >&2

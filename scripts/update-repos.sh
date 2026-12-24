@@ -379,6 +379,9 @@ filter_platform_versions() {
     [ "$found" = true ] || echo "[]"
 }
 
+# The platform update needs root
+is_root() { [ "$(id -u)" -eq 0 ]; }
+
 # The platform updater that sits next to this script
 platform_script() {
     echo "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/update-platform.sh"
@@ -1557,6 +1560,10 @@ main() {
             for repo in lacylights-fe lacylights-rpi lacylights-go; do
                 if [ "$repo" = "lacylights-rpi" ] && [ ! -x "$(platform_script)" ]; then
                     print_warning "Platform updater not installed, skipping lacylights-rpi"
+                    continue
+                fi
+                if [ "$repo" = "lacylights-rpi" ] && ! is_root; then
+                    print_warning "Not running as root, skipping lacylights-rpi (use sudo)"
                     continue
                 fi
                 if ! update_repo "$repo" "latest"; then

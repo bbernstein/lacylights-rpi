@@ -493,10 +493,25 @@ if [ "$DEPLOY_BACKEND" = true ]; then
     print_success "Backend binary synced"
 fi
 
+# Record the platform version this checkout comes from, but only when this run
+# also installed its nginx config (NGINX_DEPLOYED).
+record_platform_version() {
+    local version
+    if [ "$NGINX_DEPLOYED" != true ]; then
+        print_warning "nginx was not updated, so the platform version was not recorded"
+        return 0
+    fi
+    version=$(cat "$LOCAL_DIR/VERSION")
+    version="v${version#v}"
+    print_info "Setting platform version to $version"
+    echo "$version" | ssh "$PI_HOST" "sudo mkdir -p /opt/lacylights/platform && sudo tee /opt/lacylights/platform/.lacylights-version > /dev/null"
+}
+
 # Deploy system configuration files (nginx and frontend service)
 print_header "Deploying System Configuration"
 
 # Deploy nginx configuration
+NGINX_DEPLOYED=false
 if [ -f "$LOCAL_DIR/nginx/lacylights" ]; then
     print_info "Deploying nginx configuration..."
     cat "$LOCAL_DIR/nginx/lacylights" | ssh "$PI_HOST" "sudo tee /etc/nginx/sites-available/lacylights > /dev/null"
@@ -510,6 +525,7 @@ if [ -f "$LOCAL_DIR/nginx/lacylights" ]; then
         # Reload nginx to apply changes
         ssh "$PI_HOST" "sudo systemctl reload nginx"
         print_success "nginx reloaded"
+        NGINX_DEPLOYED=true
     else
         print_error "nginx configuration test failed"
         print_warning "Continuing with deployment, but nginx may not be configured correctly"
@@ -609,10 +625,7 @@ if [ "$DEPLOY_BACKEND" = true ]; then
 
     print_success "Update scripts deployed"
 
-    # Record the platform version these scripts come from
-    PLATFORM_VERSION=$(cat "$LOCAL_DIR/VERSION")
-    print_info "Setting platform version to v${PLATFORM_VERSION#v}"
-    echo "v${PLATFORM_VERSION#v}" | ssh "$PI_HOST" "sudo mkdir -p /opt/lacylights/platform && sudo tee /opt/lacylights/platform/.lacylights-version > /dev/null"
+    record_platform_version
 fi
 
 # Setup version management directories
